@@ -1,5 +1,12 @@
 # Build against local checkouts of agl, agc, and nex next to this repo instead
 # of the revisions pinned in Cargo.toml. Copy to .cargo/config.toml (gitignored).
+#
+# If your ~/.gitconfig rewrites https://github.com/ to git@github.com:, also
+# uncomment the `[net]` section below so Cargo uses your system git CLI.
+
+# [net]
+# git-fetch-with-cli = true
+
 [patch."https://github.com/thinkany-ai/agl"]
 agl = { path = "../agl" }
 

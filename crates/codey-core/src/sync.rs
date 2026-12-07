@@ -316,22 +316,85 @@ struct State {
     url: Option<String>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
-    Mutex::new(State {
-        local: HashMap::new(),
-        private: HashSet::new(),
-        bot_members: HashSet::new(),
-        workspaces: Vec::new(),
-        bots: Vec::new(),
-        groups: Vec::new(),
-        bots_unsupported: HashSet::new(),
-        device_meta: HashMap::new(),
-        deletes: Vec::new(),
-        inbox: None,
-        url: None,
-    })
-});
-static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Encapsulated runtime state for cross-device thread/workspace/bot sync.
+/// Can be instantiated standalone in unit tests without touching process globals.
+pub struct SyncState {
+    inner: Mutex<State>,
+    start: tokio::sync::Mutex<()>,
+}
+
+impl SyncState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(State {
+                local: HashMap::new(),
+                private: HashSet::new(),
+                bot_members: HashSet::new(),
+                workspaces: Vec::new(),
+                bots: Vec::new(),
+                groups: Vec::new(),
+                bots_unsupported: HashSet::new(),
+                device_meta: HashMap::new(),
+                deletes: Vec::new(),
+                inbox: None,
+                url: None,
+            }),
+            start: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn saved_workspaces(&self, workspaces: &[Workspace]) {
+        self.inner.lock().unwrap().workspaces =
+            workspaces.iter().filter(|w| w.device.is_none()).cloned().collect();
+    }
+
+    pub fn workspaces(&self) -> Vec<Workspace> {
+        self.inner.lock().unwrap().workspaces.clone()
+    }
+
+    pub fn saved_bots(&self, bots: &[Bot], groups: &[Group]) {
+        let mut state = self.inner.lock().unwrap();
+        state.bots = bots.iter().filter(|b| b.device.is_none()).cloned().collect();
+        state.groups = groups.iter().filter(|g| g.device.is_none()).cloned().collect();
+    }
+
+    pub fn bots_unsupported(&self) -> HashSet<String> {
+        self.inner.lock().unwrap().bots_unsupported.clone()
+    }
+
+    pub fn set_bots_unsupported(&self, machine: &str, unsupported: bool) {
+        let mut state = self.inner.lock().unwrap();
+        if unsupported {
+            state.bots_unsupported.insert(machine.to_string());
+        } else {
+            state.bots_unsupported.remove(machine);
+        }
+    }
+
+    pub fn record_device_meta(&self, machine: String, version: Option<String>, self_update: bool) {
+        self.inner.lock().unwrap().device_meta.insert(machine, (version, self_update));
+    }
+
+    pub fn device_meta(&self, machine: &str) -> Option<(Option<String>, bool)> {
+        self.inner.lock().unwrap().device_meta.get(machine).cloned()
+    }
+
+    pub fn queue_delete(&self, machine: String, id: u64, checkout: Option<WorktreeCheckout>) {
+        self.inner.lock().unwrap().deletes.push((machine, id, checkout));
+    }
+
+    pub fn drain_deletes(&self) -> Vec<(String, u64, Option<WorktreeCheckout>)> {
+        std::mem::take(&mut self.inner.lock().unwrap().deletes)
+    }
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static SYNC_STATE: LazyLock<SyncState> = LazyLock::new(SyncState::new);
 
 /// Whether `machine` keeps its own threads and workspaces for this device
 /// to mirror. Legacy SSH records stay here until migration commits.
@@ -343,7 +406,7 @@ fn mirrors(machine: &str) -> bool {
 pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
     let (tx, rx) = mpsc::unbounded();
     {
-        let mut state = STATE.lock().unwrap();
+        let mut state = SYNC_STATE.inner.lock().unwrap();
         state.inbox = Some(tx);
         state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
         state.bot_members = threads.iter().filter(|t| t.member_of.is_some()).map(|t| t.id).collect();
@@ -364,7 +427,7 @@ pub fn start(threads: &[Thread]) -> mpsc::UnboundedReceiver<Incoming> {
 /// here on another device's thread (a title, archiving) to that device,
 /// which keeps it.
 pub fn saved(threads: &[Thread]) {
-    let mut state = STATE.lock().unwrap();
+    let mut state = SYNC_STATE.inner.lock().unwrap();
     // Copy only the local threads that changed since the last save.
     state.private = threads.iter().filter(|t| t.is_bot_space()).map(|t| t.id).collect();
     state.bot_members = threads.iter().filter(|t| t.member_of.is_some()).map(|t| t.id).collect();
@@ -388,24 +451,24 @@ pub fn saved(threads: &[Thread]) {
 
 /// After every save: the workspaces that live here, for other devices.
 pub fn saved_workspaces(workspaces: &[Workspace]) {
-    STATE.lock().unwrap().workspaces = workspaces.iter().filter(|w| w.device.is_none()).cloned().collect();
+    SYNC_STATE.inner.lock().unwrap().workspaces = workspaces.iter().filter(|w| w.device.is_none()).cloned().collect();
 }
 
 /// After every save: the bots and groups that live here, for other devices.
 pub fn saved_bots(bots: &[Bot], groups: &[Group]) {
-    let mut state = STATE.lock().unwrap();
+    let mut state = SYNC_STATE.inner.lock().unwrap();
     state.bots = bots.iter().filter(|b| b.device.is_none()).cloned().collect();
     state.groups = groups.iter().filter(|g| g.device.is_none()).cloned().collect();
 }
 
 /// Devices whose Codey does not yet serve `bots.list`.
 pub fn bots_unsupported() -> HashSet<String> {
-    STATE.lock().unwrap().bots_unsupported.clone()
+    SYNC_STATE.inner.lock().unwrap().bots_unsupported.clone()
 }
 
 /// Version and self-update capability reported by `machine`'s `machine.info`.
 pub fn device_meta(machine: &str) -> Option<(Option<String>, bool)> {
-    STATE.lock().unwrap().device_meta.get(machine).cloned()
+    SYNC_STATE.inner.lock().unwrap().device_meta.get(machine).cloned()
 }
 
 /// Make a workspace on the device it lives on (it keeps the record).
@@ -457,7 +520,7 @@ fn behind(ours: &Fingerprint, theirs: &Fingerprint) -> bool {
 /// fetches it, instead of taking its copy for written.
 pub fn refused(thread: &Thread) {
     if thread.machine.is_none() && !thread.is_bot_space() {
-        STATE.lock().unwrap().local.insert(thread.id, thread.clone());
+        SYNC_STATE.inner.lock().unwrap().local.insert(thread.id, thread.clone());
     }
 }
 
@@ -466,13 +529,13 @@ pub fn deleted(machine: &str, id: u64, checkout: Option<WorktreeCheckout>) {
     if !mirrors(machine) {
         return;
     }
-    STATE.lock().unwrap().deletes.push((machine.to_string(), id, checkout));
+    SYNC_STATE.inner.lock().unwrap().deletes.push((machine.to_string(), id, checkout));
 }
 
 /// Have the window carry out another device's request; false when no
 /// window takes requests.
 pub fn send_command(method: String, params: Value, reply: futures::channel::oneshot::Sender<Result<Value, String>>) -> bool {
-    match &STATE.lock().unwrap().inbox {
+    match &SYNC_STATE.inner.lock().unwrap().inbox {
         Some(tx) => tx.unbounded_send(Incoming::Command { method, params, reply }).is_ok(),
         None => false,
     }
@@ -484,7 +547,7 @@ pub fn arrived(arrived: crate::live::Arrived) {
 }
 
 fn send(incoming: Incoming) {
-    if let Some(tx) = &STATE.lock().unwrap().inbox {
+    if let Some(tx) = &SYNC_STATE.inner.lock().unwrap().inbox {
         let _ = tx.unbounded_send(incoming);
     }
 }
@@ -527,8 +590,8 @@ pub fn remove_core_file_if_pid(pid: u32) {
 
 /// The local URL of this device's thread service, started on first use.
 pub async fn server_url() -> Result<String> {
-    let _guard = START.lock().await;
-    if let Some(url) = STATE.lock().unwrap().url.clone() {
+    let _guard = SYNC_STATE.start.lock().await;
+    if let Some(url) = SYNC_STATE.inner.lock().unwrap().url.clone() {
         return Ok(url);
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -585,7 +648,7 @@ pub async fn server_url() -> Result<String> {
             });
         }
     });
-    STATE.lock().unwrap().url = Some(url.clone());
+    SYNC_STATE.inner.lock().unwrap().url = Some(url.clone());
     Ok(url)
 }
 
@@ -637,7 +700,7 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
     } else if method == "usage.snapshot" {
         let enabled: Vec<String> = serde_json::from_value(params["enabled_agents"].clone()).unwrap_or_default();
         let force = params["force"].as_bool().unwrap_or(false);
-        let threads: Vec<Thread> = STATE.lock().unwrap().local.values().cloned().collect();
+        let threads: Vec<Thread> = SYNC_STATE.inner.lock().unwrap().local.values().cloned().collect();
         let snapshot = crate::usage::collect_local_snapshot_with_options(enabled, threads, force).await;
         Ok(serde_json::to_value(snapshot)?)
     } else if method == "projects.logo" {
@@ -719,7 +782,7 @@ fn put_file(params: Value, imported: bool) -> Result<Value> {
 fn handle(method: &str, params: Value) -> Result<Value> {
     match method {
         "threads.list" => {
-            let state = STATE.lock().unwrap();
+            let state = SYNC_STATE.inner.lock().unwrap();
             let list: Vec<Summary> = state
                 .local
                 .values()
@@ -730,7 +793,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         }
         "threads.get" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
-            let state = STATE.lock().unwrap();
+            let state = SYNC_STATE.inner.lock().unwrap();
             Ok(serde_json::to_value(state.local.get(&id))?)
         }
         "threads.put" => {
@@ -738,7 +801,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             // It runs here: from this device's side it is a local thread.
             thread.machine = None;
             thread.machine_name = None;
-            let mut state = STATE.lock().unwrap();
+            let mut state = SYNC_STATE.inner.lock().unwrap();
             anyhow::ensure!(!thread.is_bot_space() && !state.private.contains(&thread.id), "thread is private to this device");
             // A copy older than the record here (made before turns it has
             // not seen, kept while its device slept) would cut those turns
@@ -757,7 +820,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "threads.delete" => {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
             let stored = {
-                let mut state = STATE.lock().unwrap();
+                let mut state = SYNC_STATE.inner.lock().unwrap();
                 anyhow::ensure!(!state.bot_members.contains(&id), "thread is private to this device");
                 state.local.remove(&id)
             };
@@ -767,7 +830,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                     serde_json::from_value::<Option<WorktreeCheckout>>(params["checkout"].clone())?
             {
                 // Another thread here still works in it.
-                let shared = STATE.lock().unwrap().local.values().any(|t| t.worktree.as_ref().is_some_and(|w| w.same(&worktree)));
+                let shared = SYNC_STATE.inner.lock().unwrap().local.values().any(|t| t.worktree.as_ref().is_some_and(|w| w.same(&worktree)));
                 match worktree.validate_on_host(&project) {
                     Ok(()) if !shared => worktree.cleanup(),
                     Ok(()) => {}
@@ -777,9 +840,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             send(Incoming::Delete(id));
             Ok(json!({ "ok": true }))
         }
-        "workspaces.list" => Ok(serde_json::to_value(&STATE.lock().unwrap().workspaces)?),
+        "workspaces.list" => Ok(serde_json::to_value(&SYNC_STATE.inner.lock().unwrap().workspaces)?),
         "bots.list" => {
-            let state = STATE.lock().unwrap();
+            let state = SYNC_STATE.inner.lock().unwrap();
             Ok(json!({ "bots": state.bots, "groups": state.groups }))
         }
         "workspaces.delete" => {
@@ -891,13 +954,13 @@ struct BotsList {
 async fn poll_bots(machine: &str, backend: &agl_bridge::Backend) {
     match backend.call("bots.list", json!({})).await {
         Ok(value) => {
-            STATE.lock().unwrap().bots_unsupported.remove(machine);
+            SYNC_STATE.inner.lock().unwrap().bots_unsupported.remove(machine);
             if let Ok(list) = serde_json::from_value::<BotsList>(value) {
                 send(Incoming::Bots { machine: machine.to_string(), bots: list.bots, groups: list.groups });
             }
         }
         Err(err) if format!("{err:#}").contains("unknown method") => {
-            STATE.lock().unwrap().bots_unsupported.insert(machine.to_string());
+            SYNC_STATE.inner.lock().unwrap().bots_unsupported.insert(machine.to_string());
         }
         Err(_) => {}
     }
@@ -927,7 +990,7 @@ async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
         if self_update {
             crate::peer::mark_server(machine);
         }
-        STATE.lock().unwrap().device_meta.insert(machine.to_string(), (version, self_update));
+        SYNC_STATE.inner.lock().unwrap().device_meta.insert(machine.to_string(), (version, self_update));
     }
 }
 
@@ -935,7 +998,7 @@ async fn poll_machine_info(machine: &str, backend: &agl_bridge::Backend) {
 /// here: their workspaces and bots come with each round, their threads as they
 /// change ([`crate::live`]), and all go when the device does.
 async fn poll() {
-    let deletes = std::mem::take(&mut STATE.lock().unwrap().deletes);
+    let deletes = std::mem::take(&mut SYNC_STATE.inner.lock().unwrap().deletes);
     let mut reachable: HashMap<String, String> = crate::remote::cached_devices()
         .into_iter()
         .filter(|d| !d.is_self && d.usable())
@@ -986,7 +1049,7 @@ async fn poll() {
         }
     }
     if !failed_deletes.is_empty() {
-        STATE.lock().unwrap().deletes.extend(failed_deletes);
+        SYNC_STATE.inner.lock().unwrap().deletes.extend(failed_deletes);
     }
     for (machine, name) in reachable.into_iter().filter(|(m, _)| !crate::ssh::is_ssh(m)) {
         let backend = agl_bridge::backend_for(Some(&machine), SERVICE);
@@ -1067,20 +1130,20 @@ mod tests {
         let mut record = Thread::new(None, "claude".into(), "full".into());
         record.items.push(ChatItem::User("hi".into()));
         record.items.push(ChatItem::Assistant("hello".into()));
-        STATE.lock().unwrap().local.insert(record.id, record.clone());
+        SYNC_STATE.inner.lock().unwrap().local.insert(record.id, record.clone());
 
         // Made before the reply: writing it would cut the reply off.
         let mut stale = record.clone();
         stale.items.truncate(1);
         let put = |thread: &Thread| handle("threads.put", json!({ "thread": thread }));
         assert!(put(&stale).is_err());
-        assert_eq!(STATE.lock().unwrap().local[&record.id].items.len(), 2);
+        assert_eq!(SYNC_STATE.inner.lock().unwrap().local[&record.id].items.len(), 2);
 
         // One that goes on from it is taken.
         let mut next = record.clone();
         next.items.push(ChatItem::User("more".into()));
         assert!(put(&next).is_ok());
-        assert_eq!(STATE.lock().unwrap().local[&record.id].items.len(), 3);
+        assert_eq!(SYNC_STATE.inner.lock().unwrap().local[&record.id].items.len(), 3);
 
         // A same-length branch must not replace the current record either.
         let mut divergent = next.clone();
@@ -1088,9 +1151,9 @@ mod tests {
         // hash would miss the branch.
         divergent.items[1] = ChatItem::Assistant("world".into());
         assert!(put(&divergent).is_err());
-        let current_reply = STATE.lock().unwrap().local[&record.id].items[1].clone();
+        let current_reply = SYNC_STATE.inner.lock().unwrap().local[&record.id].items[1].clone();
         assert_eq!(content_hash(&[current_reply]), content_hash(&[ChatItem::Assistant("hello".into())]));
-        STATE.lock().unwrap().local.remove(&record.id);
+        SYNC_STATE.inner.lock().unwrap().local.remove(&record.id);
     }
 
     #[test]
@@ -1194,5 +1257,29 @@ mod tests {
         assert_eq!(woke["changed"], json!(true));
         assert!(woke["revision"].as_u64().unwrap() > rev);
         assert!(woke["sessions"].is_array());
+    }
+
+    #[test]
+    fn sync_state_tracks_workspaces_meta_bots_unsupported_and_deletes_in_isolation() {
+        let state = SyncState::new();
+        let local_ws = Workspace::new("Local".into(), None, None, None);
+        let remote_ws = Workspace::new("Remote".into(), None, Some("dev_other".into()), Some("Other".into()));
+        state.saved_workspaces(&[local_ws.clone(), remote_ws]);
+        assert_eq!(state.workspaces().len(), 1);
+        assert_eq!(state.workspaces()[0].id, local_ws.id);
+
+        state.record_device_meta("dev_a".into(), Some("0.1.30".into()), true);
+        assert_eq!(state.device_meta("dev_a"), Some((Some("0.1.30".into()), true)));
+
+        state.set_bots_unsupported("old_dev", true);
+        assert!(state.bots_unsupported().contains("old_dev"));
+        state.set_bots_unsupported("old_dev", false);
+        assert!(!state.bots_unsupported().contains("old_dev"));
+
+        state.queue_delete("dev_a".into(), 77, None);
+        let drained = state.drain_deletes();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1, 77);
+        assert!(state.drain_deletes().is_empty());
     }
 }

@@ -1388,4 +1388,73 @@ mod tests {
 
         assert!(!supports_auto_inject(agl::agents::Protocol::Acp));
     }
+
+    #[test]
+    fn protocol_initialize_ping_unknown_and_full_read_only_guards() {
+        let full_opts = Options::default();
+        let init = answer("initialize", &json!({}), &full_opts).unwrap();
+        assert_eq!(init["protocolVersion"], PROTOCOL);
+        assert_eq!(init["serverInfo"]["name"], "codey");
+
+        let scoped_opts = Options {
+            tasks_only: true,
+            with_peers: true,
+            ..Default::default()
+        };
+        let scoped_init = answer("initialize", &json!({}), &scoped_opts).unwrap();
+        assert_eq!(scoped_init["serverInfo"]["name"], "codey-tasks");
+
+        assert_eq!(answer("ping", &json!({}), &full_opts).unwrap(), json!({}));
+        assert!(answer("nonexistent/method", &json!({}), &full_opts).is_err());
+
+        // Full mode in read_only hides all mutating tools and rejects direct calls to them.
+        let ro_full = Options {
+            access: Some("read_only".into()),
+            ..Default::default()
+        };
+        let list = answer("tools/list", &json!({}), &ro_full).unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for allowed in [
+            "list_devices",
+            "list_threads",
+            "get_thread",
+            "wait_for_turn",
+            "list_workspaces",
+            "list_scheduled_tasks",
+            "list_peers",
+            "list_groups",
+        ] {
+            assert!(names.contains(&allowed), "missing read-only tool {allowed}");
+        }
+        for forbidden in [
+            "start_thread",
+            "send_message",
+            "stop_thread",
+            "create_scheduled_task",
+            "update_scheduled_task",
+            "delete_scheduled_task",
+            "ask_peer",
+            "create_bot",
+            "update_bot",
+            "delete_bot",
+            "create_group",
+            "add_bot_to_group",
+            "remove_bot_from_group",
+            "update_group",
+        ] {
+            assert!(!names.contains(&forbidden), "mutating tool {forbidden} leaked in read_only");
+            let reply = answer(
+                "tools/call",
+                &json!({ "name": forbidden, "arguments": {} }),
+                &ro_full,
+            )
+            .unwrap();
+            assert_eq!(reply["isError"], true, "{forbidden} must be rejected in read_only");
+        }
+    }
 }

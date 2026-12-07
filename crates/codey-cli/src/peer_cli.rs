@@ -300,4 +300,31 @@ mod tests {
         assert!(cli.contains("--thread 42"));
         assert!(cli.contains("阿狸"));
     }
+
+    #[test]
+    fn recognizes_peer_bot_group_commands_and_validates_args() {
+        for cmd in ["peers", "ask", "bots", "bot", "groups", "group"] {
+            assert!(is_command(cmd));
+        }
+        assert!(!is_command("threads"));
+
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(cli(&sv(&["peers", "--help"])).unwrap().contains("codey peers"));
+        assert!(cli(&sv(&["bots", "--help"])).unwrap().contains("codey bots"));
+        assert!(cli(&sv(&["groups", "--help"])).unwrap().contains("codey groups"));
+
+        assert!(cli(&[]).is_err());
+        assert!(cli(&sv(&["unknown"])).is_err());
+        assert!(cli(&sv(&["ask", "only-target"])).is_err());
+        assert!(cli(&sv(&["ask", "--thread=bad", "claude", "hi"])).is_err());
+        assert!(cli(&sv(&["ask", "--unknown", "claude", "hi"])).is_err());
+        assert!(cli(&sv(&["bots", "bogus"])).is_err());
+        assert!(cli(&sv(&["bots", "update"])).is_err());
+        assert!(cli(&sv(&["bots", "delete"])).is_err());
+        assert!(cli(&sv(&["bots", "create", "--name"])).is_err());
+        assert!(cli(&sv(&["groups", "bogus"])).is_err());
+        assert!(cli(&sv(&["groups", "add"])).is_err());
+        assert!(cli(&sv(&["groups", "remove"])).is_err());
+        assert!(cli(&sv(&["groups", "create", "--thread=nope"])).is_err());
+    }
 }

@@ -30,6 +30,8 @@ use crate::{
 
 #[path = "ssh_migration.rs"]
 pub mod migration;
+#[path = "ssh_secrets.rs"]
+pub mod secrets;
 
 const PREFIX: &str = "ssh:";
 /// The SSH-installed copy of Codey under the remote home folder.
@@ -163,6 +165,25 @@ impl Removed {
 /// How many removed servers are remembered.
 const MAX_REMOVED: usize = 50;
 
+/// On-disk representation of one SSH server. When the OS keychain stores the
+/// password, `server.password` is omitted from `ssh.json` and
+/// `password_in_keychain` is set to `true`.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedServer {
+    #[serde(flatten)]
+    server: Server,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    password_in_keychain: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct SavedDisk {
+    #[serde(default)]
+    servers: Vec<SavedServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<Removed>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
@@ -171,21 +192,95 @@ struct Saved {
     removed: Vec<Removed>,
 }
 
-fn read_saved() -> Option<Saved> {
-    let mut saved: Saved = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
-    saved.servers.retain(|s| !s.id.is_empty() && s.check().is_ok());
-    Some(saved)
+/// Encapsulated runtime state for SSH server definitions, active endpoint
+/// caches, PTY compatibility flags, and per-server setup locks.
+/// Can be instantiated standalone in unit tests.
+pub struct SshState {
+    saved: Mutex<Saved>,
+    file_stamp: Mutex<Option<(std::time::SystemTime, u64)>>,
+    core_tried: Mutex<HashMap<String, std::time::Instant>>,
+    endpoints: Mutex<HashMap<String, Endpoints>>,
+    pty_unsupported: Mutex<HashMap<String, Endpoints>>,
+    setting_up: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-static SAVED: LazyLock<Mutex<Saved>> = LazyLock::new(|| Mutex::new(read_saved().unwrap_or_default()));
-static FILE_STAMP: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+impl SshState {
+    pub fn new() -> Self {
+        Self {
+            saved: Mutex::new(Saved::default()),
+            file_stamp: Mutex::new(None),
+            core_tried: Mutex::new(HashMap::new()),
+            endpoints: Mutex::new(HashMap::new()),
+            pty_unsupported: Mutex::new(HashMap::new()),
+            setting_up: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn try_core_due(&self, id: &str) -> bool {
+        let mut tried = self.core_tried.lock().unwrap();
+        let due = tried.get(id).is_none_or(|at| at.elapsed() > Duration::from_secs(30));
+        if due {
+            tried.insert(id.to_string(), std::time::Instant::now());
+        }
+        due
+    }
+
+    pub fn invalidate_server_runtime(&self, id: &str) {
+        self.endpoints.lock().unwrap().remove(id);
+        self.pty_unsupported.lock().unwrap().remove(id);
+        self.core_tried.lock().unwrap().remove(id);
+    }
+}
+
+impl Default for SshState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn read_saved_with(
+    config_path: &Path,
+    home: &Path,
+    secret_store: &dyn secrets::SecretStore,
+) -> Option<Saved> {
+    let disk: SavedDisk = serde_json::from_slice(&std::fs::read(config_path).ok()?).ok()?;
+    let mut servers = Vec::with_capacity(disk.servers.len());
+    for entry in disk.servers {
+        let mut server = entry.server;
+        if server.auth == Auth::Password
+            && server.password.is_none()
+            && entry.password_in_keychain
+        {
+            let account = secrets::account_key(home, &server.id);
+            if let Ok(Some(password)) = secret_store.get(&account) {
+                server.password = Some(password);
+            }
+        }
+        if !server.id.is_empty() && server.check().is_ok() {
+            servers.push(server);
+        }
+    }
+    Some(Saved { servers, removed: disk.removed })
+}
+
+fn read_saved() -> Option<Saved> {
+    read_saved_with(&path(), &crate::paths::home(), &secrets::OsSecretStore)
+}
+
+static SSH_STATE: LazyLock<SshState> = LazyLock::new(|| {
+    let state = SshState::new();
+    if let Some(config) = read_saved() {
+        *state.saved.lock().unwrap() = config;
+    }
+    state
+});
 
 /// The desktop client and the service share this private config. Only the
 /// service writes it. Readers pick up its atomic replacements.
 fn saved() -> std::sync::MutexGuard<'static, Saved> {
-    let mut saved = SAVED.lock().unwrap();
+    let mut saved = SSH_STATE.saved.lock().unwrap();
     let current = std::fs::metadata(path()).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
-    let mut stamp = FILE_STAMP.lock().unwrap();
+    let mut stamp = SSH_STATE.file_stamp.lock().unwrap();
     if current != *stamp {
         if let Some(config) = read_saved() {
             *saved = config;
@@ -202,10 +297,86 @@ fn path() -> PathBuf {
     crate::paths::home().join("ssh.json")
 }
 
+fn store_with(
+    config_path: &Path,
+    home: &Path,
+    saved: &Saved,
+    secret_store: &dyn secrets::SecretStore,
+) -> Result<()> {
+    if let Some(dir) = config_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut disk_servers = Vec::with_capacity(saved.servers.len());
+    for server in &saved.servers {
+        let account = secrets::account_key(home, &server.id);
+        let mut persisted = server.clone();
+        let mut password_in_keychain = false;
+        if persisted.auth == Auth::Password {
+            if let Some(password) = persisted.password.as_deref()
+                && secret_store.set(&account, password).is_ok()
+            {
+                persisted.password = None;
+                password_in_keychain = true;
+            }
+        } else {
+            persisted.password = None;
+            let _ = secret_store.delete(&account);
+        }
+        disk_servers.push(SavedServer {
+            server: persisted,
+            password_in_keychain,
+        });
+    }
+    let disk = SavedDisk {
+        servers: disk_servers,
+        removed: saved.removed.clone(),
+    };
+    // Kept mode 0600 so fallback passwords (on headless hosts without a keyring)
+    // remain readable by the current user only.
+    agl::config::write_private(config_path, &serde_json::to_vec_pretty(&disk)?)
+}
+
 fn store(saved: &Saved) -> Result<()> {
-    std::fs::create_dir_all(crate::paths::home())?;
-    // It may hold passwords: for the user's eyes only.
-    agl::config::write_private(&path(), &serde_json::to_vec_pretty(saved)?)
+    store_with(&path(), &crate::paths::home(), saved, &secrets::OsSecretStore)
+}
+
+/// Migrate any legacy plaintext passwords inside `ssh.json` into the OS
+/// keychain when available, scrubbing plaintext from disk. Safe no-op on
+/// headless hosts without a keyring. Returns how many entries were migrated.
+pub fn migrate_passwords_to_keychain() -> Result<usize> {
+    let config_path = path();
+    let home = crate::paths::home();
+    migrate_passwords_with(&config_path, &home, &secrets::OsSecretStore)
+}
+
+fn migrate_passwords_with(
+    config_path: &Path,
+    home: &Path,
+    secret_store: &dyn secrets::SecretStore,
+) -> Result<usize> {
+    let Ok(bytes) = std::fs::read(config_path) else {
+        return Ok(0);
+    };
+    let disk: SavedDisk = serde_json::from_slice(&bytes)?;
+    let plaintext_count = disk
+        .servers
+        .iter()
+        .filter(|s| s.server.auth == Auth::Password && s.server.password.is_some())
+        .count();
+    if plaintext_count == 0 {
+        return Ok(0);
+    }
+    let Some(loaded) = read_saved_with(config_path, home, secret_store) else {
+        return Ok(0);
+    };
+    store_with(config_path, home, &loaded, secret_store)?;
+    let rewritten: SavedDisk = serde_json::from_slice(&std::fs::read(config_path)?)?;
+    let remaining_plaintext = rewritten
+        .servers
+        .iter()
+        .filter(|s| s.server.auth == Auth::Password && s.server.password.is_some())
+        .count();
+    Ok(plaintext_count.saturating_sub(remaining_plaintext))
 }
 
 pub fn servers() -> Vec<Server> {
@@ -260,9 +431,7 @@ pub fn save(mut server: Server) -> Result<Server> {
     // The connection it had is to wherever it pointed before; one that
     // came back had given up on it.
     if reconnect {
-        ENDPOINTS.lock().unwrap().remove(&server.id);
-        PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
-        CORE_TRIED.lock().unwrap().remove(&server.id);
+        SSH_STATE.invalidate_server_runtime(&server.id);
         crate::agl_bridge::forget(&server.machine());
     }
     Ok(server)
@@ -283,25 +452,19 @@ pub fn remove(id: &str) -> Result<()> {
     store(&next)?;
     *saved = next;
     drop(saved);
-    ENDPOINTS.lock().unwrap().remove(id);
-    PTY_UNSUPPORTED.lock().unwrap().remove(id);
-    CORE_TRIED.lock().unwrap().remove(id);
+    let _ = secrets::SecretStore::delete(
+        &secrets::OsSecretStore,
+        &secrets::account_key(&crate::paths::home(), id),
+    );
+    SSH_STATE.invalidate_server_runtime(id);
     crate::agl_bridge::forget(&format!("{PREFIX}{id}"));
     Ok(())
 }
 
-/// When each server was last asked whether Codey runs there, by id.
-static CORE_TRIED: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
-
 /// Whether to ask server `id` again whether Codey runs there (it sets
 /// up over SSH: not every few seconds).
 pub fn try_core_due(id: &str) -> bool {
-    let mut tried = CORE_TRIED.lock().unwrap();
-    let due = tried.get(id).is_none_or(|at| at.elapsed() > Duration::from_secs(30));
-    if due {
-        tried.insert(id.to_string(), std::time::Instant::now());
-    }
-    due
+    SSH_STATE.try_core_due(id)
 }
 
 /// Whether Codey on server `machine` keeps its threads and workspaces
@@ -636,12 +799,6 @@ struct Endpoints {
     agent: Endpoint,
 }
 
-static ENDPOINTS: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
-/// Servers whose currently running `codey serve` did not confirm `/pty`
-/// support in its WebSocket handshake, keyed by server id -> endpoint snapshot.
-static PTY_UNSUPPORTED: LazyLock<Mutex<HashMap<String, Endpoints>>> = LazyLock::new(Default::default);
-static SETTING_UP: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
-
 /// Stable marker for an SSH server whose `codey serve` is older than `/pty`
 /// support, preserved even across local desktop IPC error serialization.
 const PTY_UNSUPPORTED_ERR: &str = "remote SSH server does not support persistent PTY yet";
@@ -895,22 +1052,22 @@ pub async fn connect_pty(machine: &str) -> Result<remote::Ws> {
 
 async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::Ws> {
     let server = server_of(machine).ok_or_else(removed)?;
-    let lock = SETTING_UP.lock().unwrap().entry(server.id.clone()).or_default().clone();
+    let lock = SSH_STATE.setting_up.lock().unwrap().entry(server.id.clone()).or_default().clone();
     let _guard = lock.lock().await;
-    let cached = ENDPOINTS.lock().unwrap().get(&server.id).cloned();
+    let cached = SSH_STATE.endpoints.lock().unwrap().get(&server.id).cloned();
     let mut had_pty_unsupported = false;
     if let Some(known) = cached {
         match tunnel(&server, &known, target).await {
             Ok(ws) => return Ok(ws),
             Err(err) if err.is::<PtyUnsupported>() => {
-                if PTY_UNSUPPORTED.lock().unwrap().get(&server.id) == Some(&known) {
+                if SSH_STATE.pty_unsupported.lock().unwrap().get(&server.id) == Some(&known) {
                     return Err(err);
                 }
                 had_pty_unsupported = true;
             }
             Err(_) => {
-                ENDPOINTS.lock().unwrap().remove(&server.id);
-                PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
+                SSH_STATE.endpoints.lock().unwrap().remove(&server.id);
+                SSH_STATE.pty_unsupported.lock().unwrap().remove(&server.id);
             }
         }
     }
@@ -918,8 +1075,8 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
         Ok(endpoints) => endpoints,
         Err(err) => {
             if had_pty_unsupported {
-                if let Some(known) = ENDPOINTS.lock().unwrap().get(&server.id).cloned() {
-                    PTY_UNSUPPORTED.lock().unwrap().insert(server.id.clone(), known);
+                if let Some(known) = SSH_STATE.endpoints.lock().unwrap().get(&server.id).cloned() {
+                    SSH_STATE.pty_unsupported.lock().unwrap().insert(server.id.clone(), known);
                 }
                 return Err(PtyUnsupported.into());
             }
@@ -929,17 +1086,17 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
     if server_of(machine).is_none_or(|now| !now.same_connection(&server)) {
         bail!("the SSH server changed during connection");
     }
-    ENDPOINTS.lock().unwrap().insert(server.id.clone(), endpoints.clone());
+    SSH_STATE.endpoints.lock().unwrap().insert(server.id.clone(), endpoints.clone());
     match tunnel(&server, &endpoints, target).await {
         Ok(ws) => {
             if target == TunnelTarget::Pty {
-                PTY_UNSUPPORTED.lock().unwrap().remove(&server.id);
+                SSH_STATE.pty_unsupported.lock().unwrap().remove(&server.id);
             }
             Ok(ws)
         }
         Err(err) => {
             if err.is::<PtyUnsupported>() {
-                PTY_UNSUPPORTED.lock().unwrap().insert(server.id.clone(), endpoints);
+                SSH_STATE.pty_unsupported.lock().unwrap().insert(server.id.clone(), endpoints);
             }
             Err(err)
         }
@@ -1188,6 +1345,105 @@ mod tests {
         assert!(is_pty_unsupported(&old_daemon));
         let unrelated = anyhow!("Permission denied");
         assert!(!is_pty_unsupported(&unrelated));
+    }
+
+    #[test]
+    fn ssh_passwords_persist_in_keychain_without_plaintext_on_disk() {
+        let dir = std::env::temp_dir().join(format!("codey-ssh-kc-{}", uuid::Uuid::new_v4()));
+        let config_path = dir.join("ssh.json");
+        let store = secrets::MemorySecretStore::new();
+        let saved = Saved {
+            servers: vec![Server {
+                id: "srv1".into(),
+                name: "Prod".into(),
+                host: "10.0.0.9".into(),
+                user: Some("deploy".into()),
+                auth: Auth::Password,
+                password: Some("s3cr3t P@ss\n中文".into()),
+                ..Server::default()
+            }],
+            removed: Vec::new(),
+        };
+        store_with(&config_path, &dir, &saved, &store).unwrap();
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(raw.contains("\"password_in_keychain\": true"), "{raw}");
+        assert!(!raw.contains("s3cr3t"), "plaintext password leaked to ssh.json: {raw}");
+        assert_eq!(store.len(), 1);
+
+        let loaded = read_saved_with(&config_path, &dir, &store).unwrap();
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.servers[0].password.as_deref(), Some("s3cr3t P@ss\n中文"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_passwords_fall_back_to_private_file_when_keyring_unavailable() {
+        let dir = std::env::temp_dir().join(format!("codey-ssh-fb-{}", uuid::Uuid::new_v4()));
+        let config_path = dir.join("ssh.json");
+        let store = secrets::UnavailableSecretStore;
+        let saved = Saved {
+            servers: vec![Server {
+                id: "srv2".into(),
+                name: "VPS".into(),
+                host: "10.0.0.10".into(),
+                auth: Auth::Password,
+                password: Some("fallback-pass".into()),
+                ..Server::default()
+            }],
+            removed: Vec::new(),
+        };
+        store_with(&config_path, &dir, &saved, &store).unwrap();
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains("password_in_keychain"), "{raw}");
+        assert!(raw.contains("fallback-pass"), "{raw}");
+
+        let loaded = read_saved_with(&config_path, &dir, &store).unwrap();
+        assert_eq!(loaded.servers[0].password.as_deref(), Some("fallback-pass"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_ssh_json_migrates_to_keychain_and_cleans_up_on_auth_change() {
+        let dir = std::env::temp_dir().join(format!("codey-ssh-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("ssh.json");
+        std::fs::write(
+            &config_path,
+            r#"{"servers":[{"id":"legacy1","name":"Box","host":"10.0.0.11","auth":"password","password":"old-plain-secret"}]}"#,
+        )
+        .unwrap();
+
+        let store = secrets::MemorySecretStore::new();
+        assert_eq!(migrate_passwords_with(&config_path, &dir, &store).unwrap(), 1);
+        // Second pass is an idempotent no-op.
+        assert_eq!(migrate_passwords_with(&config_path, &dir, &store).unwrap(), 0);
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains("old-plain-secret"), "legacy plaintext not scrubbed: {raw}");
+        assert!(raw.contains("\"password_in_keychain\": true"), "{raw}");
+        let loaded = read_saved_with(&config_path, &dir, &store).unwrap();
+        assert_eq!(loaded.servers[0].password.as_deref(), Some("old-plain-secret"));
+
+        // Switching auth away from password deletes the keychain secret.
+        let mut updated = loaded;
+        updated.servers[0].auth = Auth::Default;
+        updated.servers[0].password = None;
+        store_with(&config_path, &dir, &updated, &store).unwrap();
+        assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_state_isolates_core_retry_window_and_invalidation() {
+        let state = SshState::new();
+        assert!(state.try_core_due("srv_a"));
+        assert!(!state.try_core_due("srv_a"));
+        assert!(state.try_core_due("srv_b"));
+
+        state.invalidate_server_runtime("srv_a");
+        assert!(state.try_core_due("srv_a"));
     }
 
     /// `CODEY_SSH_TEST_HOST=<host> cargo test live_server -- --ignored --nocapture`

@@ -203,16 +203,177 @@ struct Feed {
     floor: u64,
 }
 
-static FEED: LazyLock<Mutex<Feed>> = LazyLock::new(|| {
-    Mutex::new(Feed {
-        epoch: uuid::Uuid::new_v4().simple().to_string(),
-        seq: 0,
-        entries: HashMap::new(),
-        deleted: VecDeque::new(),
-        floor: 0,
-    })
-});
-static WAKE: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| tokio::sync::watch::channel(0).0);
+/// Encapsulated live thread delta feed + wake channel.
+/// Can be instantiated standalone in unit tests without mutating process globals.
+pub struct LiveFeed {
+    inner: Mutex<Feed>,
+    wake: tokio::sync::watch::Sender<u64>,
+}
+
+impl LiveFeed {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Feed {
+                epoch: uuid::Uuid::new_v4().simple().to_string(),
+                seq: 0,
+                entries: HashMap::new(),
+                deleted: VecDeque::new(),
+                floor: 0,
+            }),
+            wake: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    pub fn epoch(&self) -> String {
+        self.inner.lock().unwrap().epoch.clone()
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.inner.lock().unwrap().seq
+    }
+
+    pub fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
+    }
+
+    pub fn publish<'a>(&self, threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
+        let mut feed = self.inner.lock().unwrap();
+        let start = feed.seq;
+        let mut present = HashSet::new();
+        for (thread, live) in threads {
+            if thread.machine.is_some() {
+                continue;
+            }
+            let live = live
+                .or_else(|| feed.entries.get(&thread.id).map(|e| e.live.clone()))
+                .unwrap_or_default();
+            if !shown(thread, Some(&live)) {
+                continue;
+            }
+            present.insert(thread.id);
+            let quick = (
+                thread.updated_at,
+                thread.items.len(),
+                thread.items.last().map(crate::threads::item_weight).unwrap_or(0),
+            );
+            let meta = serde_json::to_string(&thread.meta_clone()).unwrap_or_default();
+            let entry = feed.entries.get(&thread.id);
+            let items_changed = entry.is_none_or(|e| e.quick != quick);
+            let meta_changed = entry.is_none_or(|e| e.meta != meta);
+            let live_changed = entry.is_none_or(|e| e.live != live);
+            if !items_changed && !meta_changed && !live_changed {
+                continue;
+            }
+            let (hashes, sizes, from) = if items_changed {
+                let mut hashes = Vec::with_capacity(thread.items.len());
+                let mut sizes = Vec::with_capacity(thread.items.len());
+                for item in &thread.items {
+                    let (h, sz) = item_hash_and_size(item);
+                    hashes.push(h);
+                    sizes.push(sz);
+                }
+                let old = entry.map(|e| e.hashes.as_slice()).unwrap_or(&[]);
+                let same = old.iter().zip(&hashes).take_while(|(a, b)| a == b).count();
+                let from = if same == old.len() && same == hashes.len() { hashes.len() } else { same };
+                (hashes, sizes, from)
+            } else {
+                let e = entry.unwrap();
+                (e.hashes.clone(), e.sizes.clone(), e.hashes.len())
+            };
+            let content = if items_changed {
+                crate::sync::wire_content_hash(&thread.items)
+            } else {
+                entry.unwrap().content
+            };
+            let snapshot = if items_changed || meta_changed {
+                Arc::new(thread.clone())
+            } else {
+                entry.unwrap().thread.clone()
+            };
+            feed.seq += 1;
+            let seq = feed.seq;
+            let mut changes = feed.entries.remove(&thread.id).map(|e| e.changes).unwrap_or_default();
+            changes.push_back((seq, from));
+            while changes.len() > KEPT_CHANGES {
+                changes.pop_front();
+            }
+            feed.entries.insert(
+                thread.id,
+                Entry { thread: snapshot, hashes, sizes, meta, live, quick, content, seq, changes },
+            );
+        }
+        let gone: Vec<u64> = feed.entries.keys().filter(|id| !present.contains(id)).copied().collect();
+        for id in gone {
+            feed.entries.remove(&id);
+            feed.seq += 1;
+            let seq = feed.seq;
+            feed.deleted.push_back((seq, id));
+            while feed.deleted.len() > KEPT_DELETES {
+                if let Some((seq, _)) = feed.deleted.pop_front() {
+                    feed.floor = feed.floor.max(seq);
+                }
+            }
+        }
+        if feed.seq != start {
+            let seq = feed.seq;
+            drop(feed);
+            self.wake.send_replace(seq);
+        }
+    }
+
+    pub fn snapshot_changes(&self, epoch: &str, cursor: u64) -> Value {
+        let feed = self.inner.lock().unwrap();
+        let mut out = Changes { epoch: feed.epoch.clone(), cursor: feed.seq, ..Default::default() };
+        if epoch != feed.epoch || cursor == 0 || cursor < feed.floor || cursor > feed.seq {
+            out.reset = true;
+            out.listed = feed
+                .entries
+                .values()
+                .map(|e| Listed { id: e.thread.id, len: e.thread.items.len(), content: e.content })
+                .collect();
+            out.updates = feed.entries.values().map(|e| update_of(e, e.thread.items.len())).collect();
+            return serde_json::to_value(out).unwrap_or(Value::Null);
+        }
+        for entry in feed.entries.values().filter(|e| e.seq > cursor) {
+            let known = entry.changes.front().is_some_and(|(seq, _)| *seq <= cursor + 1);
+            let from = if known {
+                entry.changes.iter().filter(|(seq, _)| *seq > cursor).map(|(_, from)| *from).min().unwrap_or(0)
+            } else {
+                0
+            };
+            out.updates.push(update_of(entry, from));
+        }
+        for (_, id) in feed.deleted.iter().filter(|(seq, _)| *seq > cursor) {
+            if !feed.entries.contains_key(id) {
+                out.updates.push(Update {
+                    id: *id,
+                    deleted: true,
+                    meta: None,
+                    from: 0,
+                    items: Vec::new(),
+                    len: 0,
+                    content: 0,
+                    live: Live::default(),
+                    more: false,
+                });
+            }
+        }
+        serde_json::to_value(out).unwrap_or(Value::Null)
+    }
+
+    pub fn fetch_thread(&self, id: u64, from: usize, max_bytes: Option<usize>) -> Option<Update> {
+        let feed = self.inner.lock().unwrap();
+        feed.entries.get(&id).map(|entry| fetch_slice(entry, from, max_bytes))
+    }
+}
+
+impl Default for LiveFeed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static LIVE_FEED: LazyLock<LiveFeed> = LazyLock::new(LiveFeed::new);
 
 fn hash_text(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -244,78 +405,7 @@ fn shown(thread: &Thread, live: Option<&Live>) -> bool {
 /// doing (`None`: as last published). Threads missing from `threads` were
 /// deleted. Call after every change; unchanged threads cost little.
 pub fn publish<'a>(threads: impl Iterator<Item = (&'a Thread, Option<Live>)>) {
-    let mut feed = FEED.lock().unwrap();
-    let start = feed.seq;
-    let mut present = HashSet::new();
-    for (thread, live) in threads {
-        if thread.machine.is_some() {
-            continue;
-        }
-        let live = live.or_else(|| feed.entries.get(&thread.id).map(|e| e.live.clone())).unwrap_or_default();
-        if !shown(thread, Some(&live)) {
-            continue;
-        }
-        present.insert(thread.id);
-        let quick = (
-            thread.updated_at,
-            thread.items.len(),
-            thread.items.last().map(crate::threads::item_weight).unwrap_or(0),
-        );
-        let meta = serde_json::to_string(&thread.meta_clone()).unwrap_or_default();
-        let entry = feed.entries.get(&thread.id);
-        let items_changed = entry.is_none_or(|e| e.quick != quick);
-        let meta_changed = entry.is_none_or(|e| e.meta != meta);
-        let live_changed = entry.is_none_or(|e| e.live != live);
-        if !items_changed && !meta_changed && !live_changed {
-            continue;
-        }
-        let (hashes, sizes, from) = if items_changed {
-            let mut hashes = Vec::with_capacity(thread.items.len());
-            let mut sizes = Vec::with_capacity(thread.items.len());
-            for item in &thread.items {
-                let (h, sz) = item_hash_and_size(item);
-                hashes.push(h);
-                sizes.push(sz);
-            }
-            let old = entry.map(|e| e.hashes.as_slice()).unwrap_or(&[]);
-            let same = old.iter().zip(&hashes).take_while(|(a, b)| a == b).count();
-            let from = if same == old.len() && same == hashes.len() { hashes.len() } else { same };
-            (hashes, sizes, from)
-        } else {
-            let e = entry.unwrap();
-            (e.hashes.clone(), e.sizes.clone(), e.hashes.len())
-        };
-        let content = if items_changed { crate::sync::wire_content_hash(&thread.items) } else { entry.unwrap().content };
-        let snapshot = if items_changed || meta_changed { Arc::new(thread.clone()) } else { entry.unwrap().thread.clone() };
-        feed.seq += 1;
-        let seq = feed.seq;
-        let mut changes = feed.entries.remove(&thread.id).map(|e| e.changes).unwrap_or_default();
-        changes.push_back((seq, from));
-        while changes.len() > KEPT_CHANGES {
-            changes.pop_front();
-        }
-        feed.entries.insert(
-            thread.id,
-            Entry { thread: snapshot, hashes, sizes, meta, live, quick, content, seq, changes },
-        );
-    }
-    let gone: Vec<u64> = feed.entries.keys().filter(|id| !present.contains(id)).copied().collect();
-    for id in gone {
-        feed.entries.remove(&id);
-        feed.seq += 1;
-        let seq = feed.seq;
-        feed.deleted.push_back((seq, id));
-        while feed.deleted.len() > KEPT_DELETES {
-            if let Some((seq, _)) = feed.deleted.pop_front() {
-                feed.floor = feed.floor.max(seq);
-            }
-        }
-    }
-    if feed.seq != start {
-        let seq = feed.seq;
-        drop(feed);
-        WAKE.send_replace(seq);
-    }
+    LIVE_FEED.publish(threads);
 }
 
 /// Only meta changed (a save): publish it with the live state as it was.
@@ -375,50 +465,12 @@ fn update_of(entry: &Entry, from: usize) -> Update {
 async fn changes(params: Value) -> Result<Value> {
     let epoch = params["epoch"].as_str().unwrap_or_default().to_string();
     let cursor = params["cursor"].as_u64().unwrap_or(0);
-    let mut wake = WAKE.subscribe();
-    let current = FEED.lock().unwrap().epoch.clone();
+    let mut wake = LIVE_FEED.subscribe_wake();
+    let current = LIVE_FEED.epoch();
     if epoch == current && cursor > 0 {
         let _ = tokio::time::timeout(WAIT, wake.wait_for(|seq| *seq > cursor)).await;
     }
-    let feed = FEED.lock().unwrap();
-    let mut out = Changes { epoch: feed.epoch.clone(), cursor: feed.seq, ..Default::default() };
-    if epoch != feed.epoch || cursor == 0 || cursor < feed.floor || cursor > feed.seq {
-        out.reset = true;
-        out.listed = feed
-            .entries
-            .values()
-            .map(|e| Listed { id: e.thread.id, len: e.thread.items.len(), content: e.content })
-            .collect();
-        // Meta and live state are small: they come along, items are fetched.
-        out.updates = feed.entries.values().map(|e| update_of(e, e.thread.items.len())).collect();
-        return Ok(serde_json::to_value(out)?);
-    }
-    for entry in feed.entries.values().filter(|e| e.seq > cursor) {
-        // Changes older than the ones kept: everything.
-        let known = entry.changes.front().is_some_and(|(seq, _)| *seq <= cursor + 1);
-        let from = if known {
-            entry.changes.iter().filter(|(seq, _)| *seq > cursor).map(|(_, from)| *from).min().unwrap_or(0)
-        } else {
-            0
-        };
-        out.updates.push(update_of(entry, from));
-    }
-    for (_, id) in feed.deleted.iter().filter(|(seq, _)| *seq > cursor) {
-        if !feed.entries.contains_key(id) {
-            out.updates.push(Update {
-                id: *id,
-                deleted: true,
-                meta: None,
-                from: 0,
-                items: Vec::new(),
-                len: 0,
-                content: 0,
-                live: Live::default(),
-                more: false,
-            });
-        }
-    }
-    Ok(serde_json::to_value(out)?)
+    Ok(LIVE_FEED.snapshot_changes(&epoch, cursor))
 }
 
 /// Whether `method` is one of these, served by [`serve`].
@@ -462,9 +514,8 @@ pub async fn serve(method: String, params: Value) -> Result<Value> {
             let id = params["id"].as_u64().ok_or_else(|| anyhow!("id is required"))?;
             let from = params["from"].as_u64().unwrap_or(0) as usize;
             let max_bytes = params["max_bytes"].as_u64().map(|n| n as usize);
-            let feed = FEED.lock().unwrap();
-            Ok(match feed.entries.get(&id) {
-                Some(entry) => serde_json::to_value(fetch_slice(entry, from, max_bytes))?,
+            Ok(match LIVE_FEED.fetch_thread(id, from, max_bytes) {
+                Some(update) => serde_json::to_value(update)?,
                 None => Value::Null,
             })
         }
@@ -498,9 +549,64 @@ struct Following {
     patches: HashMap<(String, u64), Value>,
 }
 
-static FOLLOWING: LazyLock<Mutex<Following>> = LazyLock::new(|| Mutex::new(Following::default()));
-static FETCH_LIMIT: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES));
+/// Encapsulated follower state for remote devices' live thread mirrors and
+/// bounded concurrent transcript fetch semaphore.
+pub struct FollowerState {
+    inner: Mutex<Following>,
+    fetch_limit: tokio::sync::Semaphore,
+}
+
+impl FollowerState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Following::default()),
+            fetch_limit: tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES),
+        }
+    }
+
+    pub fn reach_of(&self, machine: &str, reachable_hint: bool) -> Reach {
+        let state = self.inner.lock().unwrap();
+        if state.live.contains(machine) {
+            Reach::Connected
+        } else if state.outdated.contains(machine) {
+            Reach::Outdated
+        } else if state.running.contains(machine) || reachable_hint {
+            Reach::Connecting
+        } else {
+            Reach::Unavailable
+        }
+    }
+
+    pub fn mark_live(&self, machine: &str) {
+        let mut state = self.inner.lock().unwrap();
+        state.outdated.remove(machine);
+        state.live.insert(machine.to_string());
+    }
+
+    pub fn mark_outdated(&self, machine: &str) {
+        let mut state = self.inner.lock().unwrap();
+        state.live.remove(machine);
+        state.outdated.insert(machine.to_string());
+    }
+
+    pub fn mark_applied(&self, machine: &str, thread: &Thread) {
+        self.inner.lock().unwrap().known.insert((machine.to_string(), thread.id), Patch::of(thread));
+    }
+
+    pub fn forget_thread(&self, machine: &str, id: u64) {
+        let mut state = self.inner.lock().unwrap();
+        state.known.remove(&(machine.to_string(), id));
+        state.patches.remove(&(machine.to_string(), id));
+    }
+}
+
+impl Default for FollowerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static FOLLOWER_STATE: LazyLock<FollowerState> = LazyLock::new(FollowerState::new);
 
 /// How another device's workspaces can be shown now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,7 +623,7 @@ pub enum Reach {
 
 /// How `machine`'s workspaces can be shown now.
 pub fn reach(machine: &str) -> Reach {
-    let state = FOLLOWING.lock().unwrap();
+    let state = FOLLOWER_STATE.inner.lock().unwrap();
     if state.live.contains(machine) {
         Reach::Connected
     } else if state.outdated.contains(machine) {
@@ -544,7 +650,7 @@ pub enum Arrived {
 /// Follow `machine`'s threads while it is reachable. Cheap to call again.
 pub fn follow(machine: String) {
     {
-        let mut state = FOLLOWING.lock().unwrap();
+        let mut state = FOLLOWER_STATE.inner.lock().unwrap();
         if !state.running.insert(machine.clone()) {
             return;
         }
@@ -552,7 +658,7 @@ pub fn follow(machine: String) {
     agl_bridge::runtime().spawn(async move {
         run(&machine).await;
         {
-            let mut state = FOLLOWING.lock().unwrap();
+            let mut state = FOLLOWER_STATE.inner.lock().unwrap();
             state.running.remove(&machine);
             state.live.remove(&machine);
         }
@@ -583,7 +689,7 @@ async fn run(machine: &str) {
                 if format!("{err:#}").contains("unknown method") {
                     // An older Codey: nothing of it shows until it is updated.
                     {
-                        let mut state = FOLLOWING.lock().unwrap();
+                        let mut state = FOLLOWER_STATE.inner.lock().unwrap();
                         state.live.remove(machine);
                         state.outdated.insert(machine.to_string());
                     }
@@ -594,7 +700,7 @@ async fn run(machine: &str) {
                 // An SSH host remains configured while it is offline. Drop
                 // its displayed records on error.
                 if crate::ssh::is_ssh(machine)
-                    && FOLLOWING.lock().unwrap().live.remove(machine) {
+                    && FOLLOWER_STATE.inner.lock().unwrap().live.remove(machine) {
                         crate::sync::arrived(Arrived::Away { machine: machine.to_string() });
                     }
                 // Reconcile metadata on reconnect: a reset carries only
@@ -609,7 +715,7 @@ async fn run(machine: &str) {
         };
         failures = 0;
         {
-            let mut state = FOLLOWING.lock().unwrap();
+            let mut state = FOLLOWER_STATE.inner.lock().unwrap();
             state.outdated.remove(machine);
             state.live.insert(machine.to_string());
         }
@@ -690,7 +796,7 @@ struct FetchGuard {
 
 impl Drop for FetchGuard {
     fn drop(&mut self) {
-        FOLLOWING.lock().unwrap().fetching.remove(&self.key);
+        FOLLOWER_STATE.inner.lock().unwrap().fetching.remove(&self.key);
     }
 }
 
@@ -698,12 +804,12 @@ impl Drop for FetchGuard {
 /// bounded concurrency, and retry with backoff.
 pub fn refetch(machine: String, id: u64) {
     let key = (machine.clone(), id);
-    if !FOLLOWING.lock().unwrap().fetching.insert(key.clone()) {
+    if !FOLLOWER_STATE.inner.lock().unwrap().fetching.insert(key.clone()) {
         return;
     }
     agl_bridge::runtime().spawn(async move {
         let _guard = FetchGuard { key };
-        let Ok(_permit) = FETCH_LIMIT.acquire().await else {
+        let Ok(_permit) = FOLLOWER_STATE.fetch_limit.acquire().await else {
             return;
         };
         let backend = agl_bridge::backend_for(Some(&machine), crate::sync::SERVICE);
@@ -781,12 +887,12 @@ pub fn refetch(machine: String, id: u64) {
 
 /// The hub applied what `machine` said about thread `id`.
 pub fn applied(machine: &str, thread: &Thread) {
-    FOLLOWING.lock().unwrap().known.insert((machine.to_string(), thread.id), Patch::of(thread));
+    FOLLOWER_STATE.inner.lock().unwrap().known.insert((machine.to_string(), thread.id), Patch::of(thread));
 }
 
 /// The hub dropped thread `id` of `machine`.
 pub fn forget(machine: &str, id: u64) {
-    let mut state = FOLLOWING.lock().unwrap();
+    let mut state = FOLLOWER_STATE.inner.lock().unwrap();
     let key = (machine.to_string(), id);
     state.known.remove(&key);
     state.patches.remove(&key);
@@ -795,7 +901,7 @@ pub fn forget(machine: &str, id: u64) {
 /// Saved here: what changed on a thread `machine` owns goes to it.
 pub fn saved(machine: &str, thread: &Thread) {
     let key = (machine.to_string(), thread.id);
-    let mut state = FOLLOWING.lock().unwrap();
+    let mut state = FOLLOWER_STATE.inner.lock().unwrap();
     // Not on its owner yet: it goes along with its first message.
     let Some(known) = state.known.get(&key) else { return };
     let now = Patch::of(thread);
@@ -820,13 +926,13 @@ pub fn saved(machine: &str, thread: &Thread) {
 
 pub async fn flush_patches(machine: &str) {
     let patches: Vec<((String, u64), Value)> = {
-        let state = FOLLOWING.lock().unwrap();
+        let state = FOLLOWER_STATE.inner.lock().unwrap();
         state.patches.iter().filter(|((m, _), _)| m == machine).map(|(k, v)| (k.clone(), v.clone())).collect()
     };
     let backend = agl_bridge::backend_for(Some(machine), crate::sync::SERVICE);
     for (key, patch) in patches {
         if backend.call("threads.patch", patch.clone()).await.is_ok() {
-            let mut state = FOLLOWING.lock().unwrap();
+            let mut state = FOLLOWER_STATE.inner.lock().unwrap();
             if state.patches.get(&key) == Some(&patch) {
                 state.patches.remove(&key);
             }
@@ -862,7 +968,7 @@ mod tests {
     }
 
     fn take(cursor: u64) -> Changes {
-        let epoch = FEED.lock().unwrap().epoch.clone();
+        let epoch = LIVE_FEED.inner.lock().unwrap().epoch.clone();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let value = rt.block_on(changes(json!({ "epoch": epoch, "cursor": cursor }))).unwrap();
         serde_json::from_value(value).unwrap()
@@ -880,7 +986,7 @@ mod tests {
         bot_chat.bot = Some("bot-test".into());
         bot_chat.group = Some(crate::bots::Chat::default());
         publish_saved(&[ordinary.clone(), group.clone(), member.clone(), bot_chat.clone()]);
-        let feed = FEED.lock().unwrap();
+        let feed = LIVE_FEED.inner.lock().unwrap();
         assert!(feed.entries.contains_key(&ordinary.id));
         assert!(feed.entries.contains_key(&group.id));
         assert!(feed.entries.contains_key(&member.id));
@@ -893,7 +999,7 @@ mod tests {
         let id = 9_000_001;
         let mut t = thread(id, &["a", "b"]);
         publish(std::iter::once((&t, Some(Live::default()))));
-        let cursor = FEED.lock().unwrap().seq;
+        let cursor = LIVE_FEED.inner.lock().unwrap().seq;
 
         // A reply grows in place: only the last item is sent.
         t.items[1] = ChatItem::Assistant("bc".into());
@@ -1080,5 +1186,49 @@ mod tests {
         }));
         assert!(result.is_err(), "hash mismatch after mid-transfer rewrite must fail so retry restarts");
         publish(std::iter::empty());
+    }
+
+    #[test]
+    fn live_feed_and_follower_state_operate_without_global_locks() {
+        let feed = LiveFeed::new();
+        let epoch = feed.epoch();
+        assert_eq!(feed.seq(), 0);
+
+        let mut t = thread(42, &["alpha", "beta"]);
+        feed.publish(std::iter::once((&t, Some(Live::default()))));
+        let seq1 = feed.seq();
+        assert!(seq1 > 0);
+
+        // Incremental streaming edit updates only the tail item.
+        t.items[1] = ChatItem::Assistant("beta-plus".into());
+        t.updated_at += 1;
+        feed.publish(std::iter::once((&t, Some(Live { running: true, ..Default::default() }))));
+        let delta: Changes = serde_json::from_value(feed.snapshot_changes(&epoch, seq1)).unwrap();
+        assert!(!delta.reset);
+        assert_eq!(delta.updates.len(), 1);
+        assert_eq!(delta.updates[0].from, 1);
+        assert_eq!(delta.updates[0].items.len(), 1);
+        assert!(delta.updates[0].live.running);
+
+        // Mismatched epoch forces a full reset snapshot.
+        let reset: Changes = serde_json::from_value(feed.snapshot_changes("wrong-epoch", seq1)).unwrap();
+        assert!(reset.reset);
+        assert_eq!(reset.listed.len(), 1);
+
+        // Fetch returns paged slices cleanly.
+        let fetched = feed.fetch_thread(42, 0, Some(1)).unwrap();
+        assert_eq!(fetched.items.len(), 1);
+        assert!(fetched.more);
+
+        // FollowerState reach transitions work in isolation.
+        let follower = FollowerState::new();
+        assert_eq!(follower.reach_of("m1", false), Reach::Unavailable);
+        assert_eq!(follower.reach_of("m1", true), Reach::Connecting);
+        follower.mark_outdated("m1");
+        assert_eq!(follower.reach_of("m1", true), Reach::Outdated);
+        follower.mark_live("m1");
+        assert_eq!(follower.reach_of("m1", false), Reach::Connected);
+        follower.mark_applied("m1", &t);
+        follower.forget_thread("m1", t.id);
     }
 }

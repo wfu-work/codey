@@ -351,4 +351,44 @@ mod tests {
         assert!(cli.contains("tasks create --thread 7"));
         assert!(cli.contains("tasks delete <id> --thread 7"));
     }
+
+    #[test]
+    fn formats_task_lines_and_validates_cli_options() {
+        assert!(is_command("tasks"));
+        assert!(is_command("task"));
+        assert!(!is_command("threads"));
+
+        let active = format_task_line(&json!({
+            "id": "tsk_1",
+            "title": "Daily triage",
+            "enabled": true,
+            "schedule_label": "0 9 * * 1-5",
+            "next_run_local": "2026-12-08 09:00",
+        }));
+        assert!(active.contains("tsk_1") && active.contains("[enabled]") && active.contains("Daily triage"));
+
+        let paused = format_task_line(&json!({
+            "id": "tsk_2",
+            "title": "Nightly audit",
+            "enabled": false,
+            "schedule_label": "every 1h",
+        }));
+        assert!(paused.contains("[paused]") && paused.contains("next: -"));
+
+        assert_eq!(parse_target("  new_thread ").unwrap(), json!({ "kind": "new_thread" }));
+        assert!(parse_target("bot:").is_err());
+        assert!(parse_target("group:").is_err());
+
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(cli(&sv(&["tasks", "--help"])).is_ok());
+        assert!(cli(&sv(&["tasks", "unknown"])).is_err());
+        assert!(cli(&sv(&["tasks", "create", "--every", "5m", "--cron", "0 9 * * *"])).is_err());
+        assert!(cli(&sv(&["tasks", "create", "--prompt", "hi", "--every", "5m"])).is_err());
+        assert!(cli(&sv(&["tasks", "create", "--title", "t", "--every", "5m"])).is_err());
+        assert!(cli(&sv(&["tasks", "create", "--title", "t", "--prompt", "p"])).is_err());
+        assert!(cli(&sv(&["tasks", "create", "--thread=abc"])).is_err());
+        assert!(cli(&sv(&["tasks", "delete"])).is_err());
+        assert!(cli(&sv(&["tasks", "run"])).is_err());
+        assert!(cli(&sv(&["tasks", "update"])).is_err());
+    }
 }

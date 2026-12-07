@@ -513,3 +513,66 @@ fn close_pane_in_pages(pages: &mut [TerminalPage], pane_id: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_model::TerminalWorkspaceStore;
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn recognizes_term_commands_and_rejects_bad_cli_args() {
+        assert!(is_command("term"));
+        assert!(is_command("terminal"));
+        assert!(!is_command("threads"));
+
+        assert!(cli(&sv(&["term", "--help"])).is_ok());
+        assert!(cli(&sv(&["term", "bogus"])).is_err());
+        assert!(cmd_list(&sv(&["--unknown"])).is_err());
+        assert!(cmd_send(&sv(&["only_pane_id"])).is_err());
+        assert!(cmd_read(&sv(&["--lines", "not-a-number"])).is_err());
+        assert!(cmd_close(&sv(&["pane-1", "extra-arg"])).is_err());
+    }
+
+    #[test]
+    fn split_and_close_pane_in_pages_maintains_valid_workspace_tabs() {
+        let mut store = TerminalWorkspaceStore::default();
+        let ws = store.workspace_mut(None);
+        let page_id = ws.create_page(None, Some("Dev".into()), Some(PathBuf::from("/tmp")));
+        let first_pane = ws
+            .find_page(&page_id)
+            .unwrap()
+            .active_tab()
+            .unwrap()
+            .focused_pane
+            .clone();
+
+        // Missing pane returns None.
+        assert!(split_pane_in_pages(&mut ws.pages, "missing-pane", SplitAxis::Horizontal, None).is_none());
+
+        // Splitting an existing pane adds a sibling inside the same tab.
+        let second_pane = split_pane_in_pages(
+            &mut ws.pages,
+            &first_pane,
+            SplitAxis::Vertical,
+            None,
+        )
+        .expect("split should succeed");
+        assert_ne!(first_pane, second_pane);
+        assert_eq!(ws.find_page(&page_id).unwrap().tabs[0].root.pane_rects().len(), 2);
+
+        // Closing one sibling leaves the remaining pane intact.
+        assert!(close_pane_in_pages(&mut ws.pages, &second_pane));
+        assert_eq!(ws.find_page(&page_id).unwrap().tabs[0].root.pane_rects().len(), 1);
+        assert!(!close_pane_in_pages(&mut ws.pages, "missing-pane"));
+
+        // Closing the final pane removes the tab and recreates a clean fallback tab.
+        assert!(close_pane_in_pages(&mut ws.pages, &first_pane));
+        let page = ws.find_page(&page_id).unwrap();
+        assert_eq!(page.tabs.len(), 1);
+        assert_ne!(page.tabs[0].focused_pane, first_pane);
+    }
+}

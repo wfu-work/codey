@@ -98,13 +98,104 @@ struct State {
     host_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    account: None,
-    cached_client: None,
-    host: HostStatus::Off,
-    host_cancel: None,
-    host_task: None,
-});
+/// Encapsulated runtime state for the `nex` relay account, cached device list,
+/// RTT measurements, direct-connect capability set, and browser OAuth sign-in.
+/// Can be instantiated standalone in unit tests without touching process globals.
+pub struct RemoteState {
+    account_state: Mutex<State>,
+    devices: Mutex<Vec<Device>>,
+    relay_rtt: Mutex<HashMap<String, (u32, Instant)>>,
+    direct_capable: Mutex<HashSet<String>>,
+    login: Mutex<(Login, Option<tokio::task::JoinHandle<()>>)>,
+    #[cfg(feature = "app")]
+    client_names: Mutex<(String, HashMap<String, String>)>,
+}
+
+impl RemoteState {
+    pub fn new() -> Self {
+        Self {
+            account_state: Mutex::new(State {
+                account: None,
+                cached_client: None,
+                host: HostStatus::Off,
+                host_cancel: None,
+                host_task: None,
+            }),
+            devices: Mutex::new(Vec::new()),
+            relay_rtt: Mutex::new(HashMap::new()),
+            direct_capable: Mutex::new(HashSet::new()),
+            login: Mutex::new((Login::Idle, None)),
+            #[cfg(feature = "app")]
+            client_names: Mutex::new(Default::default()),
+        }
+    }
+
+    pub fn cached_devices(&self) -> Vec<Device> {
+        self.devices.lock().unwrap().clone()
+    }
+
+    pub fn set_devices(&self, devices: Vec<Device>) {
+        *self.devices.lock().unwrap() = devices;
+    }
+
+    pub fn record_relay_rtt(&self, device: String, ms: u32) {
+        self.relay_rtt.lock().unwrap().insert(device, (ms, Instant::now()));
+    }
+
+    pub fn relay_rtt(&self, device: &str) -> Option<u32> {
+        self.relay_rtt
+            .lock()
+            .unwrap()
+            .get(device)
+            .filter(|(_, at)| at.elapsed() < RTT_FRESH)
+            .map(|(ms, _)| *ms)
+    }
+
+    pub fn set_direct_capable(&self, ids: HashSet<String>) {
+        *self.direct_capable.lock().unwrap() = ids;
+    }
+
+    pub fn is_direct_capable(&self, device: &str) -> bool {
+        self.direct_capable.lock().unwrap().contains(device)
+    }
+
+    pub fn login_status(&self) -> Login {
+        self.login.lock().unwrap().0.clone()
+    }
+
+    pub fn set_login(&self, state: Login) {
+        self.login.lock().unwrap().0 = state;
+    }
+
+    pub fn cancel_login(&self) {
+        let mut login = self.login.lock().unwrap();
+        if let Some(task) = login.1.take() {
+            task.abort();
+        }
+        login.0 = Login::Idle;
+    }
+
+    pub fn clear_account_devices(&self) {
+        self.direct_capable.lock().unwrap().clear();
+        self.devices.lock().unwrap().retain(|d| !d.via_account || d.peer.is_some());
+    }
+
+    #[cfg(feature = "app")]
+    pub fn update_client_names(&self, name: String, hosts: &[Device]) {
+        *self.client_names.lock().unwrap() = (
+            name,
+            hosts.iter().map(|d| (d.id.clone(), d.name.clone())).collect(),
+        );
+    }
+}
+
+impl Default for RemoteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static REMOTE_STATE: LazyLock<RemoteState> = LazyLock::new(RemoteState::new);
 
 fn path() -> PathBuf {
     crate::paths::home().join("nex.json")
@@ -123,7 +214,7 @@ pub fn init() {
         peer::set_share(true);
     }
     let signed_in = account.is_some();
-    STATE.lock().unwrap().account = account;
+    REMOTE_STATE.account_state.lock().unwrap().account = account;
     peer::start();
     if signed_in {
         start_host();
@@ -141,7 +232,7 @@ pub fn init() {
 /// Sign in to an account no relay knows, or out of it.
 #[cfg(test)]
 pub fn set_test_account(signed_in: bool) {
-    STATE.lock().unwrap().account = signed_in.then(|| Account {
+    REMOTE_STATE.account_state.lock().unwrap().account = signed_in.then(|| Account {
         server: "http://127.0.0.1:9".into(),
         credential: DeviceCredential {
             account_id: "acc_test".into(),
@@ -155,7 +246,7 @@ pub fn set_test_account(signed_in: bool) {
 
 /// This device's link, when signed in.
 pub fn status() -> Option<Status> {
-    let state = STATE.lock().unwrap();
+    let state = REMOTE_STATE.account_state.lock().unwrap();
     let account = state.account.as_ref()?;
     Some(Status {
         server: account.server.clone(),
@@ -167,7 +258,7 @@ pub fn status() -> Option<Status> {
 
 /// The relay and this device's id, when signed in.
 pub fn account() -> Option<(String, String)> {
-    let state = STATE.lock().unwrap();
+    let state = REMOTE_STATE.account_state.lock().unwrap();
     state
         .account
         .as_ref()
@@ -175,7 +266,7 @@ pub fn account() -> Option<(String, String)> {
 }
 
 pub fn client() -> Result<NexClient, String> {
-    let mut state = STATE.lock().unwrap();
+    let mut state = REMOTE_STATE.account_state.lock().unwrap();
     let account = state
         .account
         .as_ref()
@@ -246,25 +337,19 @@ fn read_device_name() -> String {
 // The desktop gets names from the core's snapshot. Rendering a window
 // must never initialize a second copy of the pairing/relay state.
 #[cfg(feature = "app")]
-static CLIENT_NAMES: LazyLock<Mutex<(String, HashMap<String, String>)>> = LazyLock::new(Default::default);
-
-#[cfg(feature = "app")]
 pub fn update_client_names(name: String, hosts: &[Device]) {
-    *CLIENT_NAMES.lock().unwrap() = (
-        name,
-        hosts.iter().map(|d| (d.id.clone(), d.name.clone())).collect(),
-    );
+    REMOTE_STATE.update_client_names(name, hosts);
 }
 
 /// This device's name as the others see it.
 pub fn this_name() -> String {
     #[cfg(feature = "app")]
     if crate::desktop_core::is_client() {
-        let names = CLIENT_NAMES.lock().unwrap();
+        let names = REMOTE_STATE.client_names.lock().unwrap();
         return if names.0.is_empty() { device_name() } else { names.0.clone() };
     }
     if account().is_some()
-        && let Some(me) = DEVICES.lock().unwrap().iter().find(|d| d.is_self) {
+        && let Some(me) = REMOTE_STATE.devices.lock().unwrap().iter().find(|d| d.is_self) {
             return me.name.clone();
         }
     peer::saved_name().unwrap_or_else(device_name)
@@ -274,12 +359,12 @@ pub fn this_name() -> String {
 pub fn name_of(id: &str) -> String {
     #[cfg(feature = "app")]
     if crate::desktop_core::is_client() {
-        return CLIENT_NAMES.lock().unwrap().1.get(id).cloned().unwrap_or_else(|| id.to_string());
+        return REMOTE_STATE.client_names.lock().unwrap().1.get(id).cloned().unwrap_or_else(|| id.to_string());
     }
     if crate::ssh::is_ssh(id) {
         return crate::ssh::name_of(id).unwrap_or_else(|| id.to_string());
     }
-    if let Some(device) = DEVICES.lock().unwrap().iter().find(|d| d.id == id) {
+    if let Some(device) = REMOTE_STATE.devices.lock().unwrap().iter().find(|d| d.id == id) {
         return device.name.clone();
     }
     peer::peers()
@@ -298,7 +383,7 @@ fn link(server: String, credential: DeviceCredential, account: Option<String>, h
         account,
     };
     save(&account)?;
-    STATE.lock().unwrap().account = Some(account);
+    REMOTE_STATE.account_state.lock().unwrap().account = Some(account);
     peer::reset_tickets();
     if host && peer::share().is_none() {
         peer::set_share(true);
@@ -345,7 +430,7 @@ pub async fn enrollment_invite() -> Result<EnrollmentInvite> {
         "a relay invitation needs a base URL without credentials, query, or fragment"
     );
     let invitation = client.create_pairing_code().await?;
-    let state = STATE.lock().unwrap();
+    let state = REMOTE_STATE.account_state.lock().unwrap();
     if state.account.as_ref().is_none_or(|a| a.credential.device_id != client.device_id()) {
         anyhow::bail!("the signed-in device changed while creating the invitation");
     }
@@ -389,7 +474,7 @@ pub async fn enroll(server: &str, account_id: &str, code: &str) -> Result<String
     static ENROLL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ENROLL.lock().await;
     let previous = {
-        let state = STATE.lock().unwrap();
+        let state = REMOTE_STATE.account_state.lock().unwrap();
         existing_enrollment(state.account.as_ref(), server, account_id)?.cloned()
     };
     if let Some(previous) = &previous {
@@ -399,7 +484,7 @@ pub async fn enroll(server: &str, account_id: &str, code: &str) -> Result<String
                 anyhow::ensure!(me.account_id == account_id && me.device_id == previous.credential.device_id,
                     "the relay identity differs from the credentials saved on this server");
                 let restart = {
-                    let state = STATE.lock().unwrap();
+                    let state = REMOTE_STATE.account_state.lock().unwrap();
                     recheck_enrollment(&state, server, account_id, Some(previous))?;
                     peer::enable_sharing_if_unset()? || state.host != HostStatus::On
                 };
@@ -425,7 +510,7 @@ pub async fn enroll(server: &str, account_id: &str, code: &str) -> Result<String
         if credential.account_id != account_id {
             anyhow::bail!("the invitation belongs to another account");
         }
-        let mut state = STATE.lock().unwrap();
+        let mut state = REMOTE_STATE.account_state.lock().unwrap();
         recheck_enrollment(&state, server, account_id, previous.as_ref())?;
         let account = Account {
             server: server.trim_end_matches('/').into(), credential: credential.clone(),
@@ -467,7 +552,7 @@ pub async fn rename(device_id: String, name: String) -> Result<()> {
         let relay_name = name.clone();
         agl_bridge::spawn(async move { client.rename(&id, &relay_name).await }).await?;
     }
-    if let Some(me) = DEVICES.lock().unwrap().iter_mut().find(|d| d.is_self) {
+    if let Some(me) = REMOTE_STATE.devices.lock().unwrap().iter_mut().find(|d| d.is_self) {
         me.name = name;
     }
     Ok(())
@@ -497,14 +582,14 @@ pub async fn sign_out() -> Result<()> {
         let _ = agl_bridge::spawn(async move { client.revoke(&id).await }).await;
     }
     {
-        let mut state = STATE.lock().unwrap();
+        let mut state = REMOTE_STATE.account_state.lock().unwrap();
         state.account = None;
         state.cached_client = None;
     }
     let _ = std::fs::remove_file(path());
     peer::reset_tickets();
-    DIRECT_CAPABLE.lock().unwrap().clear();
-    DEVICES.lock().unwrap().retain(|d| !d.via_account || d.peer.is_some());
+    REMOTE_STATE.direct_capable.lock().unwrap().clear();
+    REMOTE_STATE.devices.lock().unwrap().retain(|d| !d.via_account || d.peer.is_some());
     Ok(())
 }
 
@@ -528,7 +613,7 @@ pub fn hosting() -> bool {
 pub fn set_hosting(on: bool) -> Result<()> {
     peer::set_share(on);
     {
-        let mut state = STATE.lock().unwrap();
+        let mut state = REMOTE_STATE.account_state.lock().unwrap();
         if let Some(account) = state.account.as_mut() {
             account.host = on;
             save(account)?;
@@ -552,7 +637,7 @@ pub fn stop_hosting() {
 }
 
 fn stop_host() {
-    let mut state = STATE.lock().unwrap();
+    let mut state = REMOTE_STATE.account_state.lock().unwrap();
     if let Some(cancel) = state.host_cancel.take() {
         cancel.cancel();
     }
@@ -606,12 +691,12 @@ fn start_host() {
     let client = match client() {
         Ok(client) => client,
         Err(err) => {
-            STATE.lock().unwrap().host = HostStatus::Failed(err);
+            REMOTE_STATE.account_state.lock().unwrap().host = HostStatus::Failed(err);
             return;
         }
     };
     let cancel = CancellationToken::new();
-    let mut state = STATE.lock().unwrap();
+    let mut state = REMOTE_STATE.account_state.lock().unwrap();
     state.host = HostStatus::On;
     state.host_cancel = Some(cancel.clone());
     let previous = state.host_task.take();
@@ -650,7 +735,7 @@ fn start_host() {
                     }
                 }
             }
-            let mut state = STATE.lock().unwrap();
+            let mut state = REMOTE_STATE.account_state.lock().unwrap();
             if !cancel.is_cancelled() {
                 state.host = HostStatus::Failed(message);
                 state.host_cancel = None;
@@ -741,22 +826,12 @@ impl Device {
     }
 }
 
-static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
-static RELAY_RTT: LazyLock<Mutex<HashMap<String, (u32, Instant)>>> = LazyLock::new(Default::default);
-/// Account devices that are online, hand out tickets for a direct
-/// connection, and are not paired (those have a direct way of their own).
-static DIRECT_CAPABLE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 /// A measurement older than this says nothing about the relay now.
 const RTT_FRESH: Duration = Duration::from_secs(180);
 
 /// The last round trip through the relay to a device, while it is fresh.
 pub fn relay_rtt(device: &str) -> Option<u32> {
-    RELAY_RTT
-        .lock()
-        .unwrap()
-        .get(device)
-        .filter(|(_, at)| at.elapsed() < RTT_FRESH)
-        .map(|(ms, _)| *ms)
+    REMOTE_STATE.relay_rtt(device)
 }
 
 /// Which way to a device that answers both ways: the direct one, unless it
@@ -780,12 +855,12 @@ fn direct_capable(info: &DeviceInfo, peers: &[peer::Peer]) -> bool {
 
 /// The devices as last listed.
 pub fn cached_devices() -> Vec<Device> {
-    DEVICES.lock().unwrap().clone()
+    REMOTE_STATE.devices.lock().unwrap().clone()
 }
 
 fn refresh_cache_names() {
     let peers = peer::peers();
-    for device in DEVICES.lock().unwrap().iter_mut().filter(|d| !d.is_self) {
+    for device in REMOTE_STATE.devices.lock().unwrap().iter_mut().filter(|d| !d.is_self) {
         if let Some(p) = peers.iter().find(|p| p.is(&device.id)) {
             device.name = p.display_name();
         } else if let Some(alias) = peer::alias(&device.id) {
@@ -809,7 +884,7 @@ pub async fn devices() -> Result<Vec<Device>> {
     let mut matched = HashSet::new();
     match relay {
         Some(Ok(list)) => {
-            *DIRECT_CAPABLE.lock().unwrap() =
+            *REMOTE_STATE.direct_capable.lock().unwrap() =
                 list.iter().filter(|d| direct_capable(d, &peers)).map(|d| d.id.clone()).collect();
             for info in list {
                 let peer = peers
@@ -931,7 +1006,7 @@ pub async fn devices() -> Result<Vec<Device>> {
             server,
         });
     }
-    *DEVICES.lock().unwrap() = out.clone();
+    *REMOTE_STATE.devices.lock().unwrap() = out.clone();
     Ok(out)
 }
 
@@ -941,7 +1016,7 @@ async fn measure_relay() {
     let Ok(list) = client.devices().await else { return };
     let peers = peer::peers();
     let direct: Vec<String> = list.iter().filter(|d| direct_capable(d, &peers)).map(|d| d.id.clone()).collect();
-    *DIRECT_CAPABLE.lock().unwrap() = direct.iter().cloned().collect();
+    *REMOTE_STATE.direct_capable.lock().unwrap() = direct.iter().cloned().collect();
     let probes = list
         .into_iter()
         .filter(|d| !d.is_self && d.online && has_service(d, "echo"))
@@ -969,7 +1044,7 @@ async fn measure_relay() {
     // Both ways to every device at once: which one a connection takes
     // follows from the two.
     let (results, ()) = tokio::join!(futures::future::join_all(probes), peer::measure_account(direct));
-    let mut rtts = RELAY_RTT.lock().unwrap();
+    let mut rtts = REMOTE_STATE.relay_rtt.lock().unwrap();
     for (id, ms) in results.into_iter().flatten() {
         rtts.insert(id, (ms, Instant::now()));
     }
@@ -1006,7 +1081,7 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
         anyhow::bail!(t("that device is no longer connected to this one"));
     }
     let client = client().map_err(|e| anyhow!(e))?;
-    if DIRECT_CAPABLE.lock().unwrap().contains(device) && peer::account_direct_due(device) {
+    if REMOTE_STATE.direct_capable.lock().unwrap().contains(device) && peer::account_direct_due(device) {
         let measured = peer::direct_status(device).and_then(|s| s.rtt_ms);
         // Not measured yet counts as worth a try: on one network it is the
         // faster way by far.
@@ -1019,7 +1094,7 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
         }
     }
     let ws = client.connect(device, service).await.map_err(|e| {
-        let requires = DEVICES.lock().unwrap().iter().any(|d| d.id == device && d.requires_pairing);
+        let requires = REMOTE_STATE.devices.lock().unwrap().iter().any(|d| d.id == device && d.requires_pairing);
         if requires {
             anyhow!(t("that machine only accepts end-to-end encrypted devices; turn it on in Settings → Devices"))
         } else {
@@ -1080,23 +1155,17 @@ pub enum Login {
     Failed(String),
 }
 
-static LOGIN: Mutex<(Login, Option<tokio::task::JoinHandle<()>>)> = Mutex::new((Login::Idle, None));
-
 pub fn login_status() -> Login {
-    LOGIN.lock().unwrap().0.clone()
+    REMOTE_STATE.login_status()
 }
 
 fn set_login(state: Login) {
-    LOGIN.lock().unwrap().0 = state;
+    REMOTE_STATE.set_login(state);
 }
 
 /// Give up on a browser sign-in: its link stops working.
 pub fn cancel_login() {
-    let mut login = LOGIN.lock().unwrap();
-    if let Some(task) = login.1.take() {
-        task.abort();
-    }
-    login.0 = Login::Idle;
+    REMOTE_STATE.cancel_login();
 }
 
 /// Start "Sign in with codeany.ai": listen on a loopback port and return
@@ -1132,7 +1201,7 @@ pub async fn start_login(host: bool) -> Result<String> {
             }
         }
     });
-    let mut login = LOGIN.lock().unwrap();
+    let mut login = REMOTE_STATE.login.lock().unwrap();
     login.0 = Login::Pending;
     login.1 = Some(task);
     Ok(url)
@@ -1164,7 +1233,7 @@ async fn serve_callback(mut socket: tokio::net::TcpStream, expected: &str, name:
         Err(anyhow!(t("sign-in was not approved")))
     } else {
         exchange(code, state).await.and_then(|(server, credential, account)| {
-            if STATE.lock().unwrap().account.is_some() {
+            if REMOTE_STATE.account_state.lock().unwrap().account.is_some() {
                 anyhow::bail!(t("already signed in; sign out first"));
             }
             link(server, credential, account, host)
@@ -1278,7 +1347,7 @@ async fn respond(socket: &mut tokio::net::TcpStream, status: u16, message: &str)
 /// Complete an OAuth codeany.ai login on this running core (used by `codey login`).
 pub async fn complete_login(code: &str, state: &str, host: bool, force: bool) -> Result<Status> {
     let (server, credential, account) = exchange(code, state).await?;
-    if !force && STATE.lock().unwrap().account.is_some() {
+    if !force && REMOTE_STATE.account_state.lock().unwrap().account.is_some() {
         anyhow::bail!(t("already signed in; sign out first"));
     }
     if force && let Ok(old) = client() {
@@ -1586,5 +1655,49 @@ mod login_tests {
             state,
         )
         .is_err());
+    }
+
+    #[test]
+    fn remote_state_manages_devices_rtt_direct_capability_and_login_in_isolation() {
+        let state = super::RemoteState::new();
+        assert_eq!(state.login_status(), super::Login::Idle);
+        state.set_login(super::Login::Pending);
+        assert_eq!(state.login_status(), super::Login::Pending);
+        state.cancel_login();
+        assert_eq!(state.login_status(), super::Login::Idle);
+
+        state.record_relay_rtt("dev_a".into(), 27);
+        assert_eq!(state.relay_rtt("dev_a"), Some(27));
+        assert_eq!(state.relay_rtt("dev_missing"), None);
+
+        state.set_direct_capable(["dev_a".to_string()].into_iter().collect());
+        assert!(state.is_direct_capable("dev_a"));
+        assert!(!state.is_direct_capable("dev_b"));
+
+        let mk_device = |id: &str, via_account: bool| super::Device {
+            id: id.into(),
+            name: id.into(),
+            app: None,
+            is_self: false,
+            via_account,
+            account_online: via_account,
+            shares: true,
+            peer: None,
+            requires_pairing: false,
+            direct: None,
+            relay_rtt: None,
+            last_seen_at: None,
+            ssh: false,
+            version: None,
+            self_update: false,
+            server: false,
+        };
+        state.set_devices(vec![mk_device("acct", true), mk_device("local", false)]);
+        assert_eq!(state.cached_devices().len(), 2);
+        state.clear_account_devices();
+        assert!(!state.is_direct_capable("dev_a"));
+        let remaining = state.cached_devices();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "local");
     }
 }

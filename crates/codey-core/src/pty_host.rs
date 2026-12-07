@@ -347,11 +347,45 @@ fn now_epoch_secs() -> u64 {
 /// The service another device asks for.
 pub const SERVICE: &str = "codeany.pty";
 
-static URL: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
+/// Encapsulated runtime state for the PTY host (local WebSocket URL and
+/// persistent mux session revision clock). Can be instantiated standalone in tests.
+pub struct PtyHostState {
+    url: tokio::sync::Mutex<Option<String>>,
+    mux_revision: tokio::sync::watch::Sender<u64>,
+}
+
+impl PtyHostState {
+    pub fn new() -> Self {
+        Self {
+            url: tokio::sync::Mutex::new(None),
+            mux_revision: tokio::sync::watch::channel(1).0,
+        }
+    }
+
+    pub fn bump_mux_revision(&self) {
+        self.mux_revision.send_modify(|rev| *rev = rev.saturating_add(1));
+    }
+
+    pub fn mux_revision(&self) -> u64 {
+        *self.mux_revision.borrow()
+    }
+
+    pub fn subscribe_mux_revision(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.mux_revision.subscribe()
+    }
+}
+
+impl Default for PtyHostState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static PTY_HOST_STATE: LazyLock<PtyHostState> = LazyLock::new(PtyHostState::new);
 
 /// The local URL of the shell service, started on first use.
 pub async fn server_url() -> Result<String> {
-    let mut started = URL.lock().await;
+    let mut started = PTY_HOST_STATE.url.lock().await;
     if let Some(url) = started.clone() {
         return Ok(url);
     }
@@ -489,19 +523,16 @@ pub fn kill_mux_session_async(machine: Option<String>, session_id: String) {
 /// Revision clock incremented whenever any persistent mux session is created,
 /// killed, exits, or changes its [`MuxMeta`] (title, agent, status).
 /// Powers event-driven `terminal.sessions.watch` without fixed-interval polling.
-static MUX_REVISION: LazyLock<tokio::sync::watch::Sender<u64>> =
-    LazyLock::new(|| tokio::sync::watch::channel(1).0);
-
 pub fn bump_mux_revision() {
-    MUX_REVISION.send_modify(|rev| *rev = rev.saturating_add(1));
+    PTY_HOST_STATE.bump_mux_revision();
 }
 
 pub fn mux_revision() -> u64 {
-    *MUX_REVISION.borrow()
+    PTY_HOST_STATE.mux_revision()
 }
 
 pub fn subscribe_mux_revision() -> tokio::sync::watch::Receiver<u64> {
-    MUX_REVISION.subscribe()
+    PTY_HOST_STATE.subscribe_mux_revision()
 }
 
 /// Gracefully terminate all active persistent mux sessions during service shutdown.
@@ -1603,5 +1634,16 @@ mod resolve_tests {
         assert!(looks_like_working_chunk("⠋ Thinking..."));
         assert!(looks_like_approval_prompt("Do you want to proceed?\n1. Yes, allow once"));
         assert!(looks_like_done_cue("* Sautéed for 2s · done 12:22"));
+    }
+
+    #[test]
+    fn pty_host_state_tracks_mux_revisions_in_isolation() {
+        let state = PtyHostState::new();
+        assert_eq!(state.mux_revision(), 1);
+        let rx = state.subscribe_mux_revision();
+        state.bump_mux_revision();
+        state.bump_mux_revision();
+        assert_eq!(state.mux_revision(), 3);
+        assert_eq!(*rx.borrow(), 3);
     }
 }

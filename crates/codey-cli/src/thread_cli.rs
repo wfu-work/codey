@@ -396,3 +396,129 @@ fn absolute(path: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::Pending;
+    use crate::threads::ToolStatus;
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn recognizes_all_thread_subcommands() {
+        for cmd in ["threads", "run", "say", "show", "watch", "stop", "workspace", "workspaces"] {
+            assert!(is_command(cmd), "expected {cmd} to be recognized");
+        }
+        assert!(!is_command("tasks"));
+        assert!(!is_command("mcp"));
+    }
+
+    #[test]
+    fn parses_flags_passthrough_and_errors() {
+        let parsed = parse(&sv(&[
+            "run", "-d", "build-box", "-p", "/srv/app", "--agent", "codex", "-m", "o3",
+            "--access", "edit", "-w", "--json", "-a", "--", "--not-a-flag", "hello",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.command, "run");
+        assert_eq!(parsed.device.as_deref(), Some("build-box"));
+        assert_eq!(parsed.project.as_deref(), Some("/srv/app"));
+        assert_eq!(parsed.agent.as_deref(), Some("codex"));
+        assert_eq!(parsed.model.as_deref(), Some("o3"));
+        assert_eq!(parsed.access.as_deref(), Some("edit"));
+        assert!(parsed.wait && parsed.json && parsed.all);
+        assert_eq!(parsed.words, sv(&["--not-a-flag", "hello"]));
+
+        assert!(parse(&sv(&["run", "--device"])).is_err());
+        assert!(parse(&sv(&["run", "--unknown-flag"])).is_err());
+        assert!(parse(&sv(&["threads", "--help"])).is_err());
+    }
+
+    #[test]
+    fn live_state_precedence_and_helpers() {
+        let mut live = Live::default();
+        assert_eq!(state(&live), "idle");
+
+        let bg: agl::protocol::BackgroundTask = serde_json::from_value(json!({
+            "id": "bg1",
+            "kind": "shell",
+            "label": "build",
+            "status": "running",
+        }))
+        .unwrap();
+        live.tasks.push(bg);
+        assert_eq!(state(&live), "background");
+
+        live.pending.push(Pending {
+            turn_id: "t1".into(),
+            message: "hi".into(),
+            state: "waiting".into(),
+            error: None,
+        });
+        assert_eq!(state(&live), "queued");
+
+        live.running = true;
+        assert_eq!(state(&live), "running");
+
+        assert_eq!(thread_id("42").unwrap(), 42);
+        assert!(thread_id("abc").is_err());
+        assert_eq!(text(&sv(&["fix", "bug"]), "a prompt").unwrap(), "fix bug");
+        assert!(text(&sv(&["   "]), "a prompt").is_err());
+    }
+
+    #[test]
+    fn reply_and_transcript_format_multi_turn_items() {
+        let items = vec![
+            ChatItem::User("first".into()),
+            ChatItem::Assistant("old answer".into()),
+            ChatItem::User("second".into()),
+            ChatItem::Thinking("hmm".into()),
+            ChatItem::Tool {
+                id: "1".into(),
+                title: "Read".into(),
+                detail: None,
+                path: None,
+                output: None,
+                status: ToolStatus::Done,
+                code: None,
+                images: Vec::new(),
+            },
+            ChatItem::Handoff {
+                from_agent: "claude".into(),
+                from_label: "Claude".into(),
+                to_agent: "codex".into(),
+                to_label: "Codex".into(),
+            },
+            ChatItem::Assistant("new answer".into()),
+            ChatItem::Error("minor warning".into()),
+        ];
+
+        assert_eq!(reply(&items), "new answer\n\nerror: minor warning");
+        let rendered = transcript(&items);
+        assert!(rendered.contains("› first"));
+        assert!(rendered.contains("› second"));
+        assert!(rendered.contains("  · Read\n"));
+        assert!(rendered.contains("  → Codex\n"));
+        assert!(rendered.contains("new answer"));
+        assert!(rendered.contains("error: minor warning"));
+    }
+
+    #[test]
+    fn start_thread_rejects_unknown_access_level_before_rpc() {
+        let err = start_thread(
+            None,
+            "hello",
+            Start {
+                project: None,
+                agent: Some("claude".into()),
+                model: None,
+                access: Some("superadmin".into()),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown access level"));
+    }
+}

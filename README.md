@@ -198,6 +198,7 @@ codey-i18n  ◀──  codey-common  ◀──  codey-core  ◀──  codey-cli
 - **Linux**：基于 [Cargo.toml](Cargo.toml) 中的 `[package.metadata.deb]` 与 [packaging/linux/codey.desktop](packaging/linux/codey.desktop) 构建 `.deb` 与 `.tar.gz`。
 - **Windows**：基于 [packaging/windows/codey.iss](packaging/windows/codey.iss)（Inno Setup）与 [packaging/windows/service.ps1](packaging/windows/service.ps1) 构建安装包与后台服务。
 - **本地联调依赖**：如需本地联调 `agl`、`agc` 或 `nex`，可将 [.cargo/config.local.example.toml](.cargo/config.local.example.toml) 复制为 `.cargo/config.toml`（已被 `.gitignore` 忽略）。
+- **贡献与维护规范**：详见 [CONTRIBUTING.md](CONTRIBUTING.md)（涵盖模块分层、状态容器约定、依赖锁定策略、SSH 密钥链存储及 `codey`/`codeany` 协议兼容命名边界）。
 
 ---
 

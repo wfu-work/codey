@@ -189,6 +189,9 @@ pub fn run() -> i32 {
         eprintln!("codey: migrating the server's agent configuration: {err:#}");
         return 1;
     }
+    if let Err(err) = crate::ssh::migrate_passwords_to_keychain() {
+        eprintln!("codey: migrating SSH passwords to OS keychain: {err:#}");
+    }
     if let Err(err) = agl_bridge::start_local() {
         eprintln!("codey: {err:#}");
         return 1;
