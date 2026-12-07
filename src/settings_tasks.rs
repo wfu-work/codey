@@ -382,7 +382,7 @@ impl Settings {
                                     let last = panel.read(cx).tasks().into_iter().find(|task| task.id == id).and_then(|task| task.last_thread);
                                     let Some(thread) = last else { return };
                                     if panel.read(cx).thread_title(thread).is_some() {
-                                        window.close_dialog(cx);
+                                        this.close(cx);
                                         panel.update(cx, |panel, cx| panel.select_thread(thread, window, cx));
                                     }
                                 })))

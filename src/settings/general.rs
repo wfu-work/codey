@@ -412,6 +412,19 @@ impl Settings {
                 .into_any_element(),
             cx,
         );
+        #[cfg(target_os = "macos")]
+        let tray_row = Self::row(
+            "Show menu bar icon",
+            Some(t("Keep a Codey icon in the menu bar for quick access when windows are closed.").into()),
+            Switch::new("show-tray-icon")
+                .checked(crate::tray::enabled())
+                .on_click(cx.listener(|_, enabled: &bool, _, cx| {
+                    crate::tray::set_enabled(*enabled, cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            cx,
+        );
         let content = div()
             .child(Self::row("Device connection port", Some(hint), port_control, cx))
             .when(port_override.is_some(), |this| this.child(
@@ -426,7 +439,10 @@ impl Settings {
                 cx,
             )))
             .child(login)
-            .child(background)
+            .child(background);
+        #[cfg(target_os = "macos")]
+        let content = content.child(tray_row);
+        let content = content
             .when_some(
                 self.autostart_error.clone().or_else(|| self.autostart.as_ref()?.as_ref().err().cloned()),
                 |this, err| this.child(Self::error_banner(err, cx)),
@@ -476,14 +492,11 @@ impl Settings {
 
     pub(super) fn render_appearance(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        // Match the dialog's width clamp when choosing how many previews fit.
+        // Match the full-page content column width when choosing how many previews fit.
         let inset = window_paddings(window);
-        let dialog_width = px(WIDTH).min(
-            window.viewport_size().width - inset.left - inset.right - theme.spacing_tokens().lg * 2.,
-        );
-        let grid_width = dialog_width
-            - px(NAV_WIDTH)
-            - (CONTENT_PADDING + CARD_PADDING.to_pixels(window.rem_size()) + FRAME_BORDER * 2.) * 2.;
+        let pane_width = (window.viewport_size().width - inset.left - inset.right - px(NAV_WIDTH) - CONTENT_PADDING * 2.)
+            .min(CONTENT_MAX_WIDTH);
+        let grid_width = pane_width - (CARD_PADDING.to_pixels(window.rem_size()) + px(1.)) * 2.;
         let column_gap = px(20.);
         let columns =
             (((grid_width + column_gap) / (THEME_CARD_MIN_WIDTH + column_gap)) as u16).clamp(1, 3);

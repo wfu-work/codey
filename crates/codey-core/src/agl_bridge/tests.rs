@@ -435,4 +435,80 @@ mod antigravity_compat_tests {
         assert!(!text.lines().any(|l| l.starts_with("CODEX_HOME=")));
         assert!(text.lines().any(|l| l == "CLAUDE_CONFIG_DIR=/user/claude"));
     }
+
+    fn mock_agent(id: &str, available: bool, status: &str, desktop_app: Option<&str>) -> AgentInfo {
+        AgentInfo {
+            id: id.into(),
+            name: id.into(),
+            icon: None,
+            protocol: "acp".into(),
+            available,
+            path: None,
+            version: None,
+            features: Vec::new(),
+            status: status.into(),
+            desktop_app: desktop_app.map(Into::into),
+            install: Some(agl::protocol::InstallInfo {
+                guide: Some("https://antigravity.google/".into()),
+                ..Default::default()
+            }),
+            latest_version: None,
+            update: None,
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn enrich_agent_install_adds_antigravity_cli_installer_per_platform() {
+        let mut unix = mock_agent("antigravity", false, "desktop-only", Some("/Applications/Antigravity.app"));
+        enrich_agent_install(&mut unix, false);
+        let install = unix.install.as_ref().unwrap();
+        assert_eq!(
+            install.install_command.as_deref(),
+            Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
+        );
+        assert_eq!(
+            install.guide.as_deref(),
+            Some("https://antigravity.google/docs/getting-started#antigravity-cli"),
+        );
+
+        let mut win = mock_agent("antigravity", false, "not-found", None);
+        enrich_agent_install(&mut win, true);
+        assert_eq!(
+            win.install.as_ref().unwrap().install_command.as_deref(),
+            Some("irm https://antigravity.google/cli/install.ps1 | iex"),
+        );
+
+        // Already-installed or non-Antigravity entries stay untouched.
+        let mut ready = mock_agent("antigravity", true, "ready", Some("/Applications/Antigravity.app"));
+        enrich_agent_install(&mut ready, false);
+        assert!(ready.install.as_ref().unwrap().install_command.is_none());
+
+        let mut other = mock_agent("kiro", false, "not-found", None);
+        enrich_agent_install(&mut other, false);
+        assert!(other.install.as_ref().unwrap().install_command.is_none());
+    }
+
+    #[test]
+    fn agent_is_desktop_only_detects_desktop_app_without_cli() {
+        assert!(agent_is_desktop_only(&mock_agent(
+            "antigravity",
+            false,
+            "desktop-only",
+            Some("/Applications/Antigravity.app"),
+        )));
+        assert!(agent_is_desktop_only(&mock_agent(
+            "antigravity",
+            false,
+            "",
+            Some("/Applications/Antigravity.app"),
+        )));
+        assert!(!agent_is_desktop_only(&mock_agent(
+            "antigravity",
+            true,
+            "ready",
+            Some("/Applications/Antigravity.app"),
+        )));
+        assert!(!agent_is_desktop_only(&mock_agent("antigravity", false, "not-found", None)));
+    }
 }

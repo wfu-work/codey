@@ -1,4 +1,4 @@
-//! The settings window: a modal with sections on the left, like Termany's.
+//! The full-page settings view with a left navigation rail and back-to-app control.
 
 use crate::style::AppButtonStyle as _;
 
@@ -41,12 +41,9 @@ mod script_pane;
 #[path = "settings_workspaces.rs"]
 mod workspaces_pane;
 
-/// The dialog's size; the content scrolls inside.
-pub const WIDTH: f32 = 1040.;
-pub const HEIGHT: f32 = 720.;
-const FRAME_BORDER: Pixels = px(1.);
-const NAV_WIDTH: f32 = 220.;
-const CONTENT_PADDING: Pixels = px(28.);
+const NAV_WIDTH: f32 = 240.;
+const CONTENT_MAX_WIDTH: Pixels = px(840.);
+const CONTENT_PADDING: Pixels = px(36.);
 const CARD_PADDING: Rems = rems(1.);
 const REPO: &str = "https://github.com/thinkany-ai/codeany";
 /// About-section destinations, like Termany's.
@@ -241,6 +238,12 @@ enum AgentUpdates {
     Checked(HashMap<String, crate::agl_bridge::AgentUpdate>),
 }
 
+pub enum SettingsEvent {
+    Close,
+}
+
+impl EventEmitter<SettingsEvent> for Settings {}
+
 pub struct Settings {
     section: Section,
     agent_panel: WeakEntity<AgentPanel>,
@@ -425,47 +428,120 @@ impl Settings {
         cx.notify();
     }
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
+        cx.emit(SettingsEvent::Close);
+    }
+
+    /// An empty stretch of top bar that drags (or double-click zooms) the window.
+    fn drag_strip(id: &'static str) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_1()
+            .h_full()
+            .when(cfg!(target_os = "windows"), |this| {
+                this.min_w(px(32.)).window_control_area(WindowControlArea::Drag)
+            })
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    if cfg!(target_os = "linux") {
+                        window.zoom_window();
+                    } else {
+                        window.titlebar_double_click();
+                    }
+                } else {
+                    window.start_window_move();
+                }
+            })
+    }
+
+    fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let inner_radius = (theme.radius_lg - FRAME_BORDER).max(px(0.));
+        let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
         div()
             .w(px(NAV_WIDTH))
             .flex_none()
             .h_full()
-            .px_4()
-            .py_6()
             .flex()
             .flex_col()
-            .gap_1()
-            // Overflow clips to a rectangle, so the sidebar paints its own
-            // left corners inside the dialog border.
-            .rounded_tl(inner_radius)
-            .rounded_bl(inner_radius)
             .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.border)
+            .when(reserve_window_buttons, |this| {
+                this.child(
+                    div()
+                        .h(style::layout::HEADER)
+                        .flex_none()
+                        .flex()
+                        .child(Self::drag_strip("settings-nav-drag")),
+                )
+            })
             .child(
                 div()
-                    .px_2()
-                    .pb_3()
-                    .text_size(TEXT)
-                    .text_color(theme.muted_foreground)
-                    .child(t("Settings")),
+                    .px_3()
+                    .pt(if reserve_window_buttons { px(8.) } else { px(16.) })
+                    .pb_2()
+                    .child(
+                        div()
+                            .id("settings-back-to-app")
+                            .h(px(36.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .rounded_lg()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(theme.list_hover))
+                            .child(
+                                Icon::new(IconName::ArrowLeft)
+                                    .size(ICON)
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(t("Back to app"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close(cx);
+                            })),
+                    ),
             )
-            .children(Section::GROUPS.into_iter().enumerate().flat_map(|(ix, (title, sections))| {
-                let heading = title.map(|title| {
-                    div()
-                        .px_2()
-                        .when(ix > 0, |this| this.pt_5())
-                        .pb_2()
-                        .text_size(TEXT)
-                        .text_color(theme.muted_foreground)
-                        .child(t(title))
-                        .into_any_element()
-                });
-                let items = sections.iter().map(|&section| self.render_nav_item(section, cx).into_any_element()).collect::<Vec<_>>();
-                heading.into_iter().chain(items)
-            }))
+            .child(
+                div()
+                    .id("settings-nav-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pt_2()
+                    .pb_6()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_2()
+                            .text_size(TEXT)
+                            .text_color(theme.muted_foreground)
+                            .child(t("Settings")),
+                    )
+                    .children(Section::GROUPS.into_iter().enumerate().flat_map(|(ix, (title, sections))| {
+                        let heading = title.map(|title| {
+                            div()
+                                .px_2()
+                                .when(ix > 0, |this| this.pt_5())
+                                .pb_2()
+                                .text_size(TEXT)
+                                .text_color(theme.muted_foreground)
+                                .child(t(title))
+                                .into_any_element()
+                        });
+                        let items = sections
+                            .iter()
+                            .map(|&section| self.render_nav_item(section, cx).into_any_element())
+                            .collect::<Vec<_>>();
+                        heading.into_iter().chain(items)
+                    })),
+            )
     }
 
     fn render_nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
@@ -670,10 +746,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        // Shrink with small windows rather than running off the bottom.
-        let max_height = window.viewport_size().height - px(48.);
-        // Each input submits on Enter, like clicking its button. (The dialog
-        // would otherwise take Enter as "OK" and close the whole settings.)
+        // Each input submits on Enter, like clicking its button.
         let on_enter = |input: &Entity<InputState>,
                         window: &mut Window,
                         cx: &mut Context<Self>,
@@ -708,45 +781,38 @@ impl Render for Settings {
             Section::Products => self.render_products(cx),
         };
         div()
-            .w_full()
+            .size_full()
             .min_w_0()
-            .h(px(HEIGHT))
-            .max_h(max_height)
+            .min_h_0()
             .flex()
-            // Its own text color: the window's root, which hosts dialogs, is
-            // drawn before the window puts its workspace's theme in place, so
-            // what it passes down may be another window's theme.
             .text_color(theme.foreground)
-            // The dialog around it is bare, so this is the only frame.
-            .rounded(theme.radius_lg)
-            .border(FRAME_BORDER)
-            .border_color(theme.border)
-            .overflow_hidden()
             .bg(theme.background)
-            .child(self.render_nav(cx))
+            .child(self.render_nav(window, cx))
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(style::layout::HEADER)
+                            .flex_none()
+                            .flex()
+                            .child(Self::drag_strip("settings-content-drag")),
+                    )
                     .child(
                         div()
                             .id("settings-content")
-                            .size_full()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
                             .overflow_y_scroll()
                             .px(CONTENT_PADDING)
-                            .py_6()
-                            .child(content),
-                    )
-                    .child(
-                        div().absolute().top(px(14.)).right(px(14.)).child(
-                            Button::new("close-settings")
-                                .ghost()
-                                .small()
-                                .app_icon(IconName::X)
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                            .pt_2()
+                            .pb_8()
+                            .child(div().w_full().max_w(CONTENT_MAX_WIDTH).mx_auto().child(content)),
                     ),
             )
     }

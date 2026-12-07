@@ -4,26 +4,25 @@ use super::*;
 
 impl Workspace {
     pub(super) fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.settings.clone();
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        if self.overview_open {
+            self.set_overview_open(false, cx);
+        }
         let machine = self.agent_panel.read(cx).workspace_machine();
-        settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
-        window.open_dialog(cx, move |dialog, window, _| {
-            // Centre it vertically; the dialog snaps up itself when it overflows.
-            let top = ((window.viewport_size().height - px(crate::settings::HEIGHT)) / 2.).max(px(24.));
-            dialog
-                .w(px(crate::settings::WIDTH))
-                .margin_top(top)
-                .p_0()
-                // The settings view draws its own background, border and
-                // corners; the dialog's would peek out around them.
-                .bg(gpui_kit::transparent_black())
-                .border_0()
-                // Enter belongs to the input it is typed in; it must not
-                // take the dialog's "OK" and close the settings.
-                .on_ok(|_, _, _| false)
-                .close_button(false)
-                .child(settings.clone())
-        });
+        self.settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.settings_open = false;
+        self.settings.update(cx, |settings, cx| settings.stop_recording(cx));
+        cx.notify();
     }
 
     pub(super) fn open_usage(&mut self, _: &OpenUsage, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,42 +226,54 @@ impl Workspace {
                 });
                 self.show_search_palette(picker, window, cx);
             }
-            Target::NewThreadInProject(project) => match self.mode {
-                Mode::Agent => self.agent_panel.update(cx, |panel, cx| {
-                    panel.new_thread_in_project(project, window, cx);
-                }),
-                Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
-                    main.agent_panel.update(cx, |panel, cx| panel.new_thread_in_project(project, window, cx));
-                }),
-            },
-            Target::NewProject => match self.mode {
-                Mode::Agent => self.agent_panel.update(cx, |panel, cx| panel.open_project_dialog(None, window, cx)),
-                Mode::Editor => self.with_main_window(cx, |main, window, cx| {
-                    main.agent_panel.update(cx, |panel, cx| panel.open_project_dialog(None, window, cx));
-                }),
-            },
+            Target::NewThreadInProject(project) => {
+                self.close_settings(cx);
+                match self.mode {
+                    Mode::Agent => self.agent_panel.update(cx, |panel, cx| {
+                        panel.new_thread_in_project(project, window, cx);
+                    }),
+                    Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
+                        main.agent_panel.update(cx, |panel, cx| panel.new_thread_in_project(project, window, cx));
+                    }),
+                }
+            }
+            Target::NewProject => {
+                self.close_settings(cx);
+                match self.mode {
+                    Mode::Agent => self.agent_panel.update(cx, |panel, cx| panel.open_project_dialog(None, window, cx)),
+                    Mode::Editor => self.with_main_window(cx, |main, window, cx| {
+                        main.agent_panel.update(cx, |panel, cx| panel.open_project_dialog(None, window, cx));
+                    }),
+                }
+            }
             Target::ChangeTheme => {
                 self.settings.update(cx, |settings, cx| settings.show_appearance(cx));
                 self.open_settings(&OpenSettings, window, cx);
             }
-            Target::Thread(id) => match self.mode {
-                Mode::Agent => self
-                    .agent_panel
-                    .update(cx, |panel, cx| panel.select_thread(id, window, cx)),
-                Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
-                    main.agent_panel
-                        .update(cx, |panel, cx| panel.select_thread(id, window, cx));
-                }),
-            },
+            Target::Thread(id) => {
+                self.close_settings(cx);
+                match self.mode {
+                    Mode::Agent => self
+                        .agent_panel
+                        .update(cx, |panel, cx| panel.select_thread(id, window, cx)),
+                    Mode::Editor => self.with_main_window(cx, move |main, window, cx| {
+                        main.agent_panel
+                            .update(cx, |panel, cx| panel.select_thread(id, window, cx));
+                    }),
+                }
+            }
             Target::Project(path) => {
+                self.close_settings(cx);
                 if self.root.as_ref() != Some(&path) {
                     self.set_root(Some(path), window, cx);
                 }
             }
             Target::OpenTerminalMode => {
+                self.close_settings(cx);
                 self.enter_terminal_mode(window, cx);
             }
             Target::TerminalPage(page_id) => {
+                self.close_settings(cx);
                 self.enter_terminal_mode(window, cx);
                 self.terminal_workspace
                     .update(cx, |tw, cx| tw.select_page(&page_id, window, cx));
@@ -274,6 +285,7 @@ impl Workspace {
     /// ⌘T: a new tab (terminal tab in Terminal mode, chat tab in Agent mode,
     /// surfaces launcher in an editor window).
     pub(super) fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(cx);
         if self.is_terminal_mode(cx) {
             self.terminal_workspace.update(cx, |tw, cx| tw.new_tab(window, cx));
             return;
@@ -297,6 +309,7 @@ impl Workspace {
     }
 
     pub(super) fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(cx);
         if self.is_terminal_mode(cx) {
             self.terminal_workspace
                 .update(cx, |tw, cx| tw.create_page(None, None, window, cx));

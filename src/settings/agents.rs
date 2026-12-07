@@ -437,11 +437,7 @@ impl Settings {
                         .agent_panel
                         .upgrade()
                         .is_some_and(|p| p.read(cx).agent_enabled_on(Some(&machine), &id));
-                    let detail = if agent.available {
-                        agent.version.unwrap_or_else(|| t("Version unknown").into())
-                    } else {
-                        t("Not installed").into()
-                    };
+                    let detail = agent_status_detail(&agent);
                     div()
                         .flex()
                         .items_center()
@@ -581,11 +577,7 @@ impl Settings {
             let editing = self.agent_editor.as_ref().is_some_and(|e| !e.is_draft() && e.id == id);
             let enabled = self.agent_panel.upgrade().is_some_and(|p| p.read(cx).agent_enabled(&id));
             // The version says it runs; the executable is under Edit.
-            let detail = match &agent.version {
-                _ if !agent.available => t("Not installed").to_string(),
-                Some(version) => version.clone(),
-                None => t("Version unknown").to_string(),
-            };
+            let detail = agent_status_detail(&agent);
             let operation = self.agent_operation.as_ref().filter(|operation| operation.agent == id);
             let busy = self.agent_operation.as_ref().is_some_and(|operation| !operation.finished);
             // agl describes only its built-in agents, for this platform.
@@ -595,7 +587,7 @@ impl Settings {
                 _ => None,
             };
             let action = if !agent.available {
-                install.install_command.clone().map(|command| (AgentOperationKind::Install, t("Install").to_string(), command))
+                install.install_command.clone().map(|command| (AgentOperationKind::Install, agent_install_label(&agent), command))
             } else {
                 update.as_ref().and_then(|update| {
                     let label = match &update.latest {
@@ -1049,8 +1041,8 @@ impl Settings {
                                 .outline()
                                 .app_icon(IconName::SquareTerminal)
                                 .app_label(t("Open in terminal"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.close_dialog(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close(cx);
                                     let command = command.clone();
                                     this.agent_panel
                                         .update(cx, |_, cx| cx.emit(crate::agent_panel::AgentPanelEvent::RunInTerminal(command)))
@@ -1231,7 +1223,7 @@ impl Settings {
         cx.notify();
     }
 
-    pub(super) fn stop_recording(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_recording(&mut self, cx: &mut Context<Self>) {
         if self.recording.take().is_some() {
             self._recorder = None;
             cx.notify();
@@ -1256,4 +1248,63 @@ impl Settings {
             .child(text)
     }
 
+}
+
+fn agent_status_detail(agent: &agl::protocol::AgentInfo) -> String {
+    if agent.available {
+        return agent.version.clone().unwrap_or_else(|| t("Version unknown").to_string());
+    }
+    if crate::agl_bridge::agent_is_desktop_only(agent) {
+        t("Desktop app installed · CLI not installed").to_string()
+    } else {
+        t("Not installed").to_string()
+    }
+}
+
+fn agent_install_label(agent: &agl::protocol::AgentInfo) -> String {
+    if crate::agl_bridge::agent_is_desktop_only(agent) {
+        t("Install CLI").to_string()
+    } else {
+        t("Install").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agl::protocol::AgentInfo;
+
+    use super::{agent_install_label, agent_status_detail};
+
+    fn sample_agent(available: bool, status: &str, desktop_app: Option<&str>, version: Option<&str>) -> AgentInfo {
+        AgentInfo {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            icon: None,
+            protocol: "acp".into(),
+            available,
+            path: None,
+            version: version.map(Into::into),
+            features: Vec::new(),
+            status: status.into(),
+            desktop_app: desktop_app.map(Into::into),
+            install: None,
+            latest_version: None,
+            update: None,
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn desktop_only_agent_shows_cli_status_and_install_cli_label() {
+        let desktop_only = sample_agent(false, "desktop-only", Some("/Applications/Antigravity.app"), None);
+        assert_eq!(agent_status_detail(&desktop_only), crate::i18n::t("Desktop app installed · CLI not installed"));
+        assert_eq!(agent_install_label(&desktop_only), crate::i18n::t("Install CLI"));
+
+        let missing = sample_agent(false, "not-found", None, None);
+        assert_eq!(agent_status_detail(&missing), crate::i18n::t("Not installed"));
+        assert_eq!(agent_install_label(&missing), crate::i18n::t("Install"));
+
+        let ready = sample_agent(true, "ready", Some("/Applications/Antigravity.app"), Some("1.5.0"));
+        assert_eq!(agent_status_detail(&ready), "1.5.0");
+    }
 }

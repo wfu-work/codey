@@ -234,12 +234,18 @@ impl Backend {
 
     /// Installed agents and what agl can do with each.
     pub fn detect(&self) -> impl Future<Output = Result<Vec<AgentInfo>>> + Send + 'static {
-        if self.shared.machine.is_none() {
+        let local = self.shared.machine.is_none();
+        if local {
             sync_agent_homes();
         }
         let call = self.call("agents.list", json!({}));
         async move {
             let mut agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
+            if local {
+                for agent in &mut agents {
+                    enrich_agent_install(agent, cfg!(windows));
+                }
+            }
             agents.sort_by_key(|agent| builtin_agent_ids().contains(&agent.id));
             Ok(agents)
         }

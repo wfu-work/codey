@@ -71,6 +71,8 @@ mod terminal;
 #[cfg(feature = "app")]
 mod terminal_workspace;
 mod threads;
+#[cfg(feature = "app")]
+mod tray;
 #[cfg(all(feature = "app", target_os = "macos"))]
 mod updater;
 /// Sparkle is macOS only; Windows and Linux read the CDN's release feed.
@@ -183,6 +185,7 @@ pub fn set_app_menus(cx: &mut App) {
             MenuItem::action(t("Minimize"), Minimize),
         ]),
     ]);
+    tray::refresh(cx);
 }
 
 fn main() {
@@ -381,6 +384,7 @@ fn run_app() {
             cx.on_action(|_: &QuitCompletely, cx| background::quit_completely(cx));
             cx.on_app_quit(|_| {
                 // The windows closing now are the ones to open next time.
+                tray::stop();
                 hub::quitting();
                 async {}
             })
@@ -393,12 +397,19 @@ fn run_app() {
                 cx.set_global(UpdaterRunning);
                 cx.on_action(|_: &CheckForUpdates, cx| updater::check(cx));
             }
+            tray::start(cx);
             set_app_menus(cx);
 
-            // The service remains available when the desktop closes.
+            // The service remains available when the desktop closes. When the
+            // menu bar icon is active in background mode, keep the desktop
+            // alive without a window so the tray stays accessible.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
-                    background::quit(cx);
+                    if tray::keeps_app_alive() {
+                        tray::refresh(cx);
+                    } else {
+                        background::quit(cx);
+                    }
                 }
             })
             .detach();

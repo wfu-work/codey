@@ -412,7 +412,7 @@ impl ModelPicker {
                 })
         };
 
-        let divider = || div().flex_none().w(px(32.)).h(px(1.)).bg(theme.border);
+        let divider = || div().flex_none().w(px(32.)).h(px(0.5)).bg(theme.border.opacity(0.45));
         // Favorites stay on top and settings at the bottom; the agents
         // between them scroll when they don't fit.
         let mut agents = div()
@@ -448,8 +448,8 @@ impl ModelPicker {
             .flex_col()
             .items_center()
             .gap(px(8.))
-            .border_r_1()
-            .border_color(theme.border)
+            .border_r(px(0.5))
+            .border_color(theme.border.opacity(0.45))
             .child(
                 rail_button(
                     "rail-favorites".into(),
@@ -581,8 +581,8 @@ impl ModelPicker {
             .flex()
             .items_center()
             .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
+            .border_b(px(0.5))
+            .border_color(theme.border.opacity(0.45))
             .text_size(TEXT)
             .child(div().flex_none().text_color(theme.muted_foreground).child(t("Reasoning")))
             .child(div().flex_1())
@@ -649,8 +649,8 @@ impl ModelPicker {
             .h_full()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(theme.border)
+            .border_l(px(0.5))
+            .border_color(theme.border.opacity(0.45))
             .child(header)
             .child(list)
             .into_any_element()
@@ -876,8 +876,8 @@ impl Render for ModelPicker {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .border_b_1()
-                            .border_color(theme.border)
+                            .border_b(px(0.5))
+                            .border_color(theme.border.opacity(0.45))
                             .text_size(TEXT)
                             .child(
                                 Input::new(&self.query).text_size(TEXT)

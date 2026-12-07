@@ -199,6 +199,7 @@ pub struct Workspace {
     chat_view: Entity<crate::panel_views::ChatView>,
     sidebar_view: Entity<crate::panel_views::SidebarView>,
     settings: Entity<crate::settings::Settings>,
+    settings_open: bool,
     usage_panel: Entity<crate::usage_panel::UsagePanel>,
     file_tree: Entity<FileTree>,
     surfaces: Entity<SurfaceHost>,
@@ -361,7 +362,11 @@ impl Workspace {
         };
         let terminal_workspace = cx.new(|cx| TerminalWorkspace::new(ws_id, ws_machine, root.clone(), cx));
 
+        let settings = cx.new(|cx| crate::settings::Settings::new(&agent_panel, cx));
         let mut subscriptions = vec![
+            cx.subscribe(&settings, |this, _, event: &crate::settings::SettingsEvent, cx| match event {
+                crate::settings::SettingsEvent::Close => this.close_settings(cx),
+            }),
             cx.subscribe_in(
                 &file_tree,
                 window,
@@ -431,7 +436,8 @@ impl Workspace {
             mode,
             editor_window: None,
             main_window,
-            settings: cx.new(|cx| crate::settings::Settings::new(&agent_panel, cx)),
+            settings,
+            settings_open: false,
             usage_panel: cx.new(|cx| crate::usage_panel::UsagePanel::new(&agent_panel, cx)),
             chat_view: cx.new(|cx| crate::panel_views::ChatView::new(agent_panel.clone(), cx)),
             sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), terminal_workspace.clone(), cx)),
@@ -683,12 +689,14 @@ impl Workspace {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
+                self.close_settings(cx);
                 self.preview_or_open_file(machine, path, window, cx);
             }
             AgentPanelEvent::OpenUrl { machine, url } => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
+                self.close_settings(cx);
                 let default_machine = self.remote.as_ref().map(|(m, _)| m.clone());
                 let machine = machine.clone().or(default_machine);
                 self.surfaces.update(cx, |surfaces, cx| {
@@ -741,10 +749,11 @@ impl Workspace {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
+                self.close_settings(cx);
                 self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
             }
             AgentPanelEvent::ShowAgentOperation(title, terminal) => {
-                window.close_dialog(cx);
+                self.close_settings(cx);
                 self.surfaces.update(cx, |surfaces, cx| {
                     surfaces.show_terminal_session(title.clone(), terminal.clone(), window, cx);
                 });
@@ -891,9 +900,13 @@ impl Render for Workspace {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(div().flex_1().min_h_0().child(main))
+            .child(div().flex_1().min_h_0().child(if self.settings_open {
+                self.settings.clone().into_any_element()
+            } else {
+                main.into_any_element()
+            }))
             .when(draws_window_buttons(window), |this| this.child(self.render_window_buttons(window, cx)))
-            .when(self.mode == Mode::Editor, |this| {
+            .when(self.mode == Mode::Editor && !self.settings_open, |this| {
                 this.child(self.render_status_bar(cx))
             });
 

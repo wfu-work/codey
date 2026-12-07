@@ -118,6 +118,35 @@ pub(super) fn protocol_name(protocol: agl::agents::Protocol) -> &'static str {
     }
 }
 
+/// Official Antigravity CLI (`agy`) installation guide and one-click scripts.
+const ANTIGRAVITY_CLI_GUIDE: &str = "https://antigravity.google/docs/getting-started#antigravity-cli";
+const ANTIGRAVITY_CLI_INSTALL_UNIX: &str = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+const ANTIGRAVITY_CLI_INSTALL_WINDOWS: &str = "irm https://antigravity.google/cli/install.ps1 | iex";
+
+/// Whether only the agent's desktop application was found (no CLI binary yet).
+pub fn agent_is_desktop_only(agent: &AgentInfo) -> bool {
+    !agent.available && (agent.status == "desktop-only" || agent.desktop_app.is_some())
+}
+
+/// Fill in missing local CLI installer metadata that upstream `agl` does not
+/// yet provide (currently Antigravity's `agy` CLI).
+pub(super) fn enrich_agent_install(agent: &mut AgentInfo, windows: bool) {
+    if agent.id != "antigravity" || agent.available {
+        return;
+    }
+    let install = agent.install.get_or_insert_with(Default::default);
+    if install.install_command.is_none() {
+        install.install_command = Some(if windows {
+            ANTIGRAVITY_CLI_INSTALL_WINDOWS.to_string()
+        } else {
+            ANTIGRAVITY_CLI_INSTALL_UNIX.to_string()
+        });
+    }
+    if install.guide.is_none() || install.guide.as_deref() == Some("https://antigravity.google/") {
+        install.guide = Some(ANTIGRAVITY_CLI_GUIDE.to_string());
+    }
+}
+
 /// What an update check found for one agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentUpdate {

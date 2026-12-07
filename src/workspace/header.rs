@@ -302,6 +302,9 @@ impl Workspace {
             .open(self.overview_open)
             .on_open_change(cx.listener(|this, open: &bool, _, cx| this.set_overview_open(*open, cx)))
             .p_0()
+            .when(self.overview_model_picker, |this| {
+                this.border(px(0.5)).border_color(theme.border.opacity(0.55))
+            })
             .trigger(
                 chrome_button("project-overview-button")
                     .child(Icon::new(IconName::SquareMenu).size(ICON))
@@ -1180,7 +1183,7 @@ impl Workspace {
             PanelDivider::Surfaces => ("surfaces-divider", HandleEdge::Leading),
         };
         let workspace = cx.entity().downgrade();
-        resize_handle(id, Axis::Horizontal)
+        let handle = resize_handle(id, Axis::Horizontal)
             .inside(edge)
             .on_drag(divider, move |divider, _, window, cx| {
                 // GPUI starts the drag after the pointer has already moved.
@@ -1189,6 +1192,40 @@ impl Workspace {
                 let pointer = window.mouse_position().x - inset.left;
                 let _ = workspace.update(cx, |this, cx| this.resize_panel_at(*divider, width, pointer, cx));
                 cx.new(|_| *divider)
-            })
+            });
+        match divider {
+            // Keep the sidebar edge seamless at rest while retaining drag-to-resize.
+            PanelDivider::Sidebar => handle.with_appearance(std::rc::Rc::new(|ctx, _, cx| {
+                use gpui_kit::base::ResizeHandleState;
+                let (length, opacity) = match ctx.state() {
+                    ResizeHandleState::Idle => (px(0.), 0.),
+                    ResizeHandleState::Hovered => (px(20.), 0.35),
+                    ResizeHandleState::Pressed => (px(28.), 0.6),
+                    ResizeHandleState::Dragging => (px(44.), 0.9),
+                };
+                Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .w(px(1.))
+                        .h_full()
+                        .items_center()
+                        .when(length > px(0.), |line| {
+                            line.child(deferred(
+                                div()
+                                    .flex_none()
+                                    .rounded(cx.theme().radius_full())
+                                    .bg(cx.theme().muted_foreground)
+                                    .opacity(opacity)
+                                    .w(px(3.))
+                                    .h(length)
+                                    .ml(px(-1.)),
+                            ))
+                        })
+                        .into_any_element(),
+                )
+            })),
+            PanelDivider::Surfaces => handle,
+        }
     }
 }

@@ -480,6 +480,8 @@ impl AgentPanel {
                         this.set_picker_open(*open, window, cx)
                     }))
                     .p_0()
+                    .border(px(0.5))
+                    .border_color(theme.border.opacity(0.55))
                     .trigger(
                         Button::new("agent-picker")
                             .ghost()

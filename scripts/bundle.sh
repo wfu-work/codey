@@ -27,8 +27,24 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/codey" "$APP/Contents/MacOS/codey"
 cp "assets/$ICON.icns" "$APP/Contents/Resources/"
+ICON_ENTRY="<key>CFBundleIconFile</key><string>$ICON</string>"
+if [ -d "assets/$ICON.icon" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
+    PARTIAL_PLIST=$(mktemp)
+    xcrun actool "assets/$ICON.icon" \
+        --compile "$APP/Contents/Resources" \
+        --app-icon "$ICON" \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region en \
+        --target-device mac \
+        --minimum-deployment-target 11.0 \
+        --platform macosx \
+        --output-partial-info-plist "$PARTIAL_PLIST" >/dev/null
+    rm -f "$PARTIAL_PLIST"
+    ICON_ENTRY="$ICON_ENTRY<key>CFBundleIconName</key><string>$ICON</string>"
+fi
 sed -e "s|@NAME@|$NAME|g" -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" \
-    -e "s|@VERSION@|$VERSION|g" -e "s|@ICON_ENTRY@|<key>CFBundleIconFile</key><string>$ICON</string>|g" \
+    -e "s|@VERSION@|$VERSION|g" -e "s|@ICON_ENTRY@|$ICON_ENTRY|g" \
     packaging/macos/Info.plist.in > "$APP/Contents/Info.plist"
 # Debug builds need their own bundle identity for macOS privacy prompts too.
 # The release pipeline signs the finished bundle after adding Sparkle.
