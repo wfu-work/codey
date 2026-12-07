@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Codey</title>
+  <rect x="100" y="100" width="824" height="824" rx="184" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="8"/>
+  <ellipse cx="512" cy="516" rx="268" ry="248" fill="#0F1115"/>
+  <path fill="#FFFFFF"
+        d="M 512 346 C 518.1 381.9 522.1 385.9 558 392 C 522.1 398.1 518.1 402.1 512 438 C 505.9 402.1 501.9 398.1 466 392 C 501.9 385.9 505.9 381.9 512 346 Z"/>
+  <rect x="378.0" y="501.0" width="60" height="122" rx="30.0" fill="#FFFFFF"/>
+  <rect x="586.0" y="501.0" width="60" height="122" rx="30.0" fill="#FFFFFF"/>
+</svg>

@@ -1,0 +1,156 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/codey-i18n",
+    "crates/codey-common",
+    "crates/codey-core",
+    "crates/codey-cli",
+]
+default-members = ["."]
+
+[workspace.package]
+version = "0.1.30"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/thinkany-ai/codeany"
+
+[workspace.dependencies]
+alacritty_terminal = "0.26"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libc = "0.2"
+markdown = "1"
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "ico", "webp"] }
+resvg = { version = "0.46", default-features = false }
+smallvec = "1"
+rusqlite = { version = "0.40", features = ["bundled"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+# Internal ThinkAny ecosystem crates (exact revisions locked in Cargo.lock).
+# `nex` currently publishes no git tags upstream, so it is pinned to an exact commit.
+agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.26" }
+agc-core = { git = "https://github.com/thinkany-ai/agc", tag = "v0.1.0" }
+nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
+tokio-tungstenite = "0.26"
+tokio-util = "0.7"
+reqwest = { version = "0.12", features = ["json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "process"] }
+snow = "0.9"
+hkdf = "0.12"
+sha2 = "0.10"
+local-ip-address = "0.6"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+croner = "5"
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSURL"] }
+windows-sys = { version = "0.60", features = ["Win32_Globalization", "Win32_System_Threading", "Win32_System_Console"] }
+
+[package]
+name = "codey"
+version.workspace = true
+edition.workspace = true
+description = "A local-first coding agent"
+license.workspace = true
+repository.workspace = true
+
+# `cargo deb --no-build` after `cargo build --release` (see the Linux CI job).
+[package.metadata.deb]
+name = "codey"
+maintainer = "ThinkAny, LLC"
+copyright = "ThinkAny, LLC"
+section = "devel"
+priority = "optional"
+extended-description = "Codey: a lightweight coding-agent app with an editor."
+depends = "$auto, libwebkit2gtk-4.1-0, libxkbcommon-x11-0, libvulkan1"
+assets = [
+    ["target/release/codey", "usr/bin/", "755"],
+    ["packaging/linux/codey.desktop", "usr/share/applications/", "644"],
+    ["assets/codey.png", "usr/share/pixmaps/codey.png", "644"],
+]
+
+[features]
+default = ["app", "bot-groups"]
+# The app's windows. Without it (`--no-default-features`), the binary is
+# Codey for a server: `codey serve`, the thread commands and `codey mcp`.
+app = ["dep:gpui-kit", "dep:gpui-webview", "dep:wry", "codey-core/app"]
+# Opt in locally while the Open Artifact setup is under development.
+artifacts = ["app"]
+# Multi-bot chats are available in opt-in desktop builds.
+bot-groups = ["app", "codey-core/bot-groups"]
+
+[dependencies]
+codey-i18n = { path = "crates/codey-i18n" }
+codey-common = { path = "crates/codey-common" }
+codey-core = { path = "crates/codey-core" }
+codey-cli = { path = "crates/codey-cli" }
+gpui-kit = { version = "0.8.1", optional = true, features = [
+    "tree-sitter-rust",
+    "tree-sitter-go",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-markdown",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-diff",
+] }
+gpui-webview = { version = "0.8.0", optional = true }
+# Must match the `lb-wry` fork crate that `gpui-webview 0.8.0` depends on so
+# `WebView` / `WebViewBuilder` types align cleanly.
+wry = { package = "lb-wry", version = "0.53.3", optional = true }
+alacritty_terminal = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+libc = { workspace = true }
+markdown = { workspace = true }
+regex = { workspace = true }
+image = { workspace = true }
+resvg = { workspace = true }
+smallvec = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+agl = { workspace = true }
+agc-core = { workspace = true }
+nex = { workspace = true }
+tokio-tungstenite = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+base64 = { workspace = true }
+tokio = { workspace = true }
+sha2 = { workspace = true }
+qrcode = { workspace = true }
+reqwest = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[build-dependencies]
+sha2 = { workspace = true }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

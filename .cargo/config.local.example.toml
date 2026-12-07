@@ -1,0 +1,10 @@
+# Build against local checkouts of agl, agc, and nex next to this repo instead
+# of the revisions pinned in Cargo.toml. Copy to .cargo/config.toml (gitignored).
+[patch."https://github.com/thinkany-ai/agl"]
+agl = { path = "../agl" }
+
+[patch."https://github.com/thinkany-ai/agc"]
+agc-core = { path = "../agc/crates/agc-core" }
+
+[patch."https://github.com/thinkany-ai/nex"]
+nex = { path = "../nex/crates/nex" }

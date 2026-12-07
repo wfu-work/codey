@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Codey
+Comment=A local-first coding agent
+Exec=codey %f
+Icon=codey
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=codey

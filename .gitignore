@@ -1,0 +1,56 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Packaging & release artifacts
+*.app/
+*.dmg
+*.pkg
+*.deb
+*.rpm
+*.exe
+*.msi
+*.tar.gz
+*.zip
+*.dSYM/
+
+# Local Cargo overrides (see .cargo/config.local.example.toml)
+.cargo/config.toml
+
+# macOS / Windows / Linux OS junk
+.DS_Store
+**/.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+.zed/
+*.swp
+*.swo
+*~
+
+# Local runtime state, databases, logs & secrets
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-*
+*.p12
+*.p8
+*.key
+
+# Design drafts & local coding-agent worktrees
+output/
+assets/logo-concepts/
+.claude/worktrees/
+.worktrees/

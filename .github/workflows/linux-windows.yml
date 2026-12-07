@@ -1,0 +1,162 @@
+# Builds and packages Codey for Linux and Windows. macOS uses macos.yml.
+# Packages are uploaded as workflow
+# artifacts; on a v* tag they are also attached to that tag's GitHub Release
+# and published on the CDN, where codeany.ai reads the latest version from
+# releases/desktop/latest.json.
+name: Linux & Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libssl-dev libzstd-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libxdo-dev \
+            libdbus-1-dev libpipewire-0.3-dev libgbm-dev libegl1-mesa-dev
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Package
+        run: |
+          VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+          mkdir -p target/packages
+          cargo install cargo-deb --locked
+          cargo deb --no-build --output "target/packages/codey_${VERSION}_amd64.deb"
+          STAGE="target/packages/Codey_${VERSION}_linux_x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/codey packaging/linux/codey.desktop "$STAGE/"
+          cp assets/codey.png "$STAGE/codey.png"
+          tar -czf "$STAGE.tar.gz" -C target/packages "$(basename "$STAGE")"
+          rm -rf "$STAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codey-linux-x86_64
+          path: target/packages/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (cargo pkgid --locked) -replace '.*[#@]', ''
+          New-Item -ItemType Directory -Force target/packages | Out-Null
+          magick assets/codey.png -define icon:auto-resize=256,128,64,48,32,16 target/packages/codey.ico
+          iscc /DVersion=$version /DSource=..\..\target\release packaging\windows\codey.iss
+          Compress-Archive -Path target/release/codey.exe -DestinationPath "target/packages/Codey_${version}_windows_x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codey-windows-x64
+          path: |
+            target/packages/*.exe
+            target/packages/*.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    # For the Cloudflare secrets of the codey-desktop R2 bucket.
+    environment: macos-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Attach to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The macOS release usually creates the Release first; create a
+          # draft only if it does not exist yet.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Codey ${TAG#v}" --notes ""
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+            packages/*.deb packages/*.tar.gz packages/*.exe packages/*.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish to the CDN
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          BUCKET=codey-desktop
+          CDN=https://cdn.codeany.ai
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::warning::No Cloudflare secrets: the packages are on the GitHub Release only"
+            exit 0
+          fi
+          wrangler=(npx --yes wrangler@4.154.0)
+
+          # The files of a version never change once published.
+          for file in \
+            "Codey_${VERSION}_x64_setup.exe" "Codey_${VERSION}_windows_x64.zip" \
+            "codey_${VERSION}_amd64.deb" "Codey_${VERSION}_linux_x86_64.tar.gz"; do
+            [[ -f "packages/$file" ]] || { echo "::error::Missing package $file"; exit 1; }
+            "${wrangler[@]}" r2 object put "$BUCKET/releases/$VERSION/$file" --remote \
+              --file "packages/$file" --content-type application/octet-stream \
+              --cache-control 'public, max-age=31536000, immutable'
+            curl -fsSI --retry 3 "$CDN/releases/$VERSION/$file" >/dev/null
+          done
+
+          # What codeany.ai offers for download. A rerun of an older tag must
+          # not move it back.
+          live=$(curl -fsS -H 'Cache-Control: no-cache' "$CDN/releases/desktop/latest.json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["windows"]["version"])' 2>/dev/null || true)
+          if [[ -n "$live" && "$(printf '%s\n%s\n' "$live" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "The CDN already offers $live; leaving latest.json as it is"
+            exit 0
+          fi
+          # The in-app updater reads the packages and their SHA-256 from here.
+          python3 - "$VERSION" "$CDN" > latest.json <<'PY'
+          import hashlib, json, sys
+          version, cdn = sys.argv[1], sys.argv[2]
+          def package(kind, name):
+              with open(f"packages/{name}", "rb") as f:
+                  digest = hashlib.sha256(f.read()).hexdigest()
+              return {"kind": kind, "url": f"{cdn}/releases/{version}/{name}", "sha256": digest}
+          print(json.dumps({
+              "windows": {"version": version, "files": [package("setup", f"Codey_{version}_x64_setup.exe")]},
+              "linux": {"version": version, "files": [
+                  package("deb", f"codey_{version}_amd64.deb"),
+                  package("tar", f"Codey_{version}_linux_x86_64.tar.gz"),
+              ]},
+          }))
+          PY
+          "${wrangler[@]}" r2 object put "$BUCKET/releases/desktop/latest.json" --remote \
+            --file latest.json --content-type 'application/json' \
+            --cache-control 'no-cache, max-age=0, must-revalidate'

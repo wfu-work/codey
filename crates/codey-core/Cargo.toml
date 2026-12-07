@@ -1,0 +1,48 @@
+[package]
+name = "codey-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Pure runtime flags (never pull in GPUI/WebView):
+# - `app`: packaged inside the desktop binary (disables headless server self-update
+#   and server-only relay marker).
+# - `bot-groups`: enables multi-bot group chat support.
+app = []
+bot-groups = []
+
+[dependencies]
+codey-i18n = { path = "../codey-i18n" }
+codey-common = { path = "../codey-common" }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+croner = { workspace = true }
+futures = { workspace = true }
+hkdf = { workspace = true }
+iana-time-zone = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+local-ip-address = { workspace = true }
+reqwest = { workspace = true }
+resvg = { workspace = true }
+rusqlite = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+snow = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+agl = { workspace = true }
+agc-core = { workspace = true }
+nex = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

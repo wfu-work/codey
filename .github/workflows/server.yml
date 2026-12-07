@@ -1,0 +1,221 @@
+# Codey for servers: the binary without windows (`--no-default-features`)
+# that `codey serve`, the thread commands and `codey mcp` run from. On a
+# v* tag the packages go to that tag's GitHub Release and the CDN, with the
+# index install.sh reads (releases/server/latest.txt) and install.sh itself.
+# Apart from the desktop workflows, so a problem here holds up no app release.
+name: Server
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish
+        required: false
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux_x86_64
+          - runner: ubuntu-22.04-arm
+            target: linux_aarch64
+          - runner: macos-15
+            target: macos_aarch64
+          - runner: macos-15-intel
+            target: macos_x86_64
+          - runner: windows-latest
+            target: windows_x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out release source
+        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
+          git switch --detach "refs/tags/$TAG"
+          [[ "v$(cargo pkgid --locked | sed 's/.*[#@]//')" == "$TAG" ]]
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server
+      - name: Build
+        run: cargo build --release --locked --no-default-features
+      - name: Test
+        run: cargo test --workspace --locked --no-default-features
+      - name: Package
+        shell: bash
+        run: |
+          VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+          NAME="codey-server_${VERSION}_${{ matrix.target }}.tar.gz"
+          mkdir -p target/packages
+          binary=codey
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=codey.exe; fi
+          tar -czf "target/packages/$NAME" -C target/release "$binary"
+          (cd target/packages && if command -v sha256sum >/dev/null; then sha256sum "$NAME"; else shasum -a 256 "$NAME"; fi > "$NAME.sha256")
+      - name: Exercise the Windows installer, live upgrade and logon registration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-windows-server.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codey-server-${{ matrix.target }}
+          path: target/packages/*
+
+  sign-macos:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
+    needs: build
+    strategy:
+      matrix:
+        target: [macos_aarch64, macos_x86_64]
+    runs-on: macos-15
+    environment: macos-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codey-server-${{ matrix.target }}
+          path: packages
+      - name: Sign the standalone Codey identity
+        env:
+          CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.THINKANY_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.THINKANY_API_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.THINKANY_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          archive=(packages/*.tar.gz)
+          work=$(mktemp -d "$RUNNER_TEMP/codey-sign.XXXXXX")
+          keychain="$work/server.keychain-db"
+          trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$work"' EXIT
+          umask 077
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERTIFICATE" | base64 -D > "$work/cert.p12"
+          printf '%s\n' "$NOTARY_KEY" > "$work/notary.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          tar -xzf "${archive[0]}" -C "$work" codey
+          codesign --force --options runtime --timestamp --identifier ai.codey.server \
+            --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/codey"
+          codesign --verify --strict "$work/codey"
+          ditto -c -k --keepParent "$work/codey" "$work/server.zip"
+          xcrun notarytool submit "$work/server.zip" --wait --output-format json \
+            --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$work/notary.json"
+          test "$(plutil -extract status raw -o - "$work/notary.json")" = Accepted
+          tar -czf "${archive[0]}" -C "$work" codey
+          (cd packages && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codey-server-${{ matrix.target }}
+          overwrite: true
+          path: packages/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.tag != '')
+    needs: sign-macos
+    runs-on: ubuntu-latest
+    # For the Cloudflare secrets of the codey-desktop R2 bucket.
+    environment: macos-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          pattern: codey-server-*
+          merge-multiple: true
+      - name: Attach to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Codey ${TAG#v}" --notes ""
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber packages/codey-server_*
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish to the CDN
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          BUCKET=codey-desktop
+          CDN=https://cdn.codeany.ai
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::warning::No Cloudflare secrets: the packages are on the GitHub Release only"
+            exit 0
+          fi
+          wrangler=(npx --yes wrangler@4.154.0)
+          put() {
+            "${wrangler[@]}" r2 object put "$BUCKET/$1" --remote --file "$2" --content-type "$3" --cache-control "$4"
+          }
+
+          # The files of a version never change once published.
+          for file in packages/codey-server_*; do
+            put "releases/$VERSION/$(basename "$file")" "$file" application/octet-stream 'public, max-age=31536000, immutable'
+          done
+
+          # What install.sh installs. A rerun of an older tag must not move it back.
+          live=$(curl -fsS -H 'Cache-Control: no-cache' "$CDN/releases/server/latest.txt" | awk '$1 == "version" { print $2 }' || true)
+          if [[ -n "$live" && "$(printf '%s\n%s\n' "$live" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "The CDN already offers $live; leaving latest.txt as it is"
+          else
+            {
+              echo "version $VERSION"
+              for sum in packages/codey-server_*.sha256; do
+                name=$(basename "$sum" .sha256)
+                target=${name#codey-server_${VERSION}_}
+                target=${target%.tar.gz}
+                echo "${target/_/-} $CDN/releases/$VERSION/$name $(cut -d' ' -f1 "$sum")"
+              done
+            } > latest.txt
+            cat latest.txt
+            put releases/server/latest.txt latest.txt text/plain 'no-cache, max-age=0, must-revalidate'
+            put scripts/headless-codey/install.sh packaging/scripts/headless-codey/install.sh text/plain 'public, max-age=300'
+            put scripts/headless-codey/install.ps1 packaging/scripts/headless-codey/install.ps1 text/plain 'public, max-age=300'
+            put skills/headless-codey/SKILL.md packaging/skills/headless-codey/SKILL.md 'text/markdown; charset=utf-8' 'public, max-age=300'
+            # Legacy root paths kept for existing links and older clients.
+            put install.sh packaging/scripts/headless-codey/install.sh text/plain 'public, max-age=300'
+            put install.ps1 packaging/scripts/headless-codey/install.ps1 text/plain 'public, max-age=300'
+          fi
+
+          # Versioned snapshots of the installers and agent skill.
+          put "releases/$VERSION/scripts/headless-codey/install.sh" packaging/scripts/headless-codey/install.sh text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/scripts/headless-codey/install.ps1" packaging/scripts/headless-codey/install.ps1 text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/skills/headless-codey/SKILL.md" packaging/skills/headless-codey/SKILL.md 'text/markdown; charset=utf-8' 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/install.sh" packaging/scripts/headless-codey/install.sh text/plain 'public, max-age=31536000, immutable'
+          put "releases/$VERSION/install.ps1" packaging/scripts/headless-codey/install.ps1 text/plain 'public, max-age=31536000, immutable'
