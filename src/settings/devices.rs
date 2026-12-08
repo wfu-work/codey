@@ -183,6 +183,36 @@ impl Settings {
         cx.notify();
     }
 
+    pub(super) fn save_site_url(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.site_url_input.clone() else { return };
+        let raw = input.read(cx).value().trim().to_string();
+        self.site_url_error = None;
+        self.site_url_saved = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = device_call::<String>("devices.set_site_url", json!({ "url": raw })).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(effective) => {
+                        this.site_url_saved = true;
+                        this.site_url_error = None;
+                        if let Some(st) = this.device_state.as_mut() {
+                            st.site_url = effective.clone();
+                            st.custom_site_url = if raw.is_empty() { None } else { Some(effective) };
+                        }
+                    }
+                    Err(err) => {
+                        this.site_url_saved = false;
+                        this.site_url_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn save_rename(&mut self, cx: &mut Context<Self>) {
         let (Some(input), Some(id)) = (self.name_input.clone(), self.renaming.take()) else { return };
         let name = input.read(cx).value().trim().to_string();
@@ -688,7 +718,7 @@ impl Settings {
                 .child(
                     Button::new("sign-in")
                         .primary()
-                        .app_label(if pending_login { t("Open the browser again") } else { t("Sign in with codeany.ai") })
+                        .app_label(if pending_login { t("Open the browser again") } else { t("Sign in to Codey Server") })
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx))),
                 )
@@ -719,6 +749,43 @@ impl Settings {
         );
         if let Some(remote::Status { host: remote::HostStatus::Failed(err), .. }) = &status {
             notes = notes.child(Self::error_banner(tf("Not reachable through the account: {err}", &[("err", err.to_string())]), cx));
+        }
+
+        // Self-hosted Codey Server URL row (editable while signed out; shows active relay when signed in).
+        let server_hint = if let Some(st) = &status {
+            tf("Connected to {url}. Sign out to switch servers.", &[("url", st.server.clone())])
+        } else if self.site_url_saved {
+            t("Saved. Browser sign-in and remote install scripts will use this server.").into()
+        } else {
+            t("Enter your self-hosted codey-server URL (e.g. https://codey.example.com).").into()
+        };
+        let server_control: AnyElement = if let Some(st) = &status {
+            div()
+                .text_size(TEXT)
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.muted_foreground)
+                .child(st.server.clone())
+                .into_any_element()
+        } else {
+            let input = self.site_url_input.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(input, |this, input| {
+                    this.child(div().w(px(230.)).child(Input::new(&input).text_size(TEXT)))
+                })
+                .child(
+                    Button::new("save-site-url")
+                        .outline()
+                        .app_label(if self.site_url_saved { t("Saved") } else { t("Save") })
+                        .on_click(cx.listener(|this, _, _, cx| this.save_site_url(cx))),
+                )
+                .into_any_element()
+        };
+        card = card.child(Self::row("Relay server URL", Some(server_hint), server_control, cx));
+        if let Some(err) = &self.site_url_error {
+            notes = notes.child(Self::error_banner(err.clone(), cx));
         }
 
         let sharing = state.hosting;
@@ -1032,9 +1099,26 @@ impl Settings {
         // encryption badge and the round trips.
         let mut detail: Vec<String> = Vec::new();
         match device.app.as_deref() {
-            None | Some("codeany") => {}
+            None | Some("codey") | Some("codeany") => {}
             Some("termany") => detail.push("Termany".into()),
             Some(other) => detail.push(other.into()),
+        }
+        if device.shared {
+            match &device.owner_name {
+                Some(owner) => detail.push(tf("Team shared · {owner}", &[("owner", owner.clone())])),
+                None => detail.push(t("Team shared").into()),
+            }
+        }
+        if let Some(os) = &device.os {
+            let label = match os.as_str() {
+                "macos" | "darwin" => "macOS",
+                "windows" => "Windows",
+                "ubuntu" => "Ubuntu",
+                "debian" => "Debian",
+                "arch" => "Arch Linux",
+                other => other,
+            };
+            detail.push(label.into());
         }
         if pending {
             detail.push(t("waiting for it to accept").into());
@@ -1113,7 +1197,7 @@ impl Settings {
                     }))
                     .into_any_element(),
             )
-        } else if device.via_account && (device.account_online || device.requires_pairing) && device.app.as_deref() == Some("codeany") {
+        } else if device.via_account && (device.account_online || device.requires_pairing) && matches!(device.app.as_deref(), Some("codey") | Some("codeany")) {
             let id = device.id.clone();
             Some(
                 Button::new(("e2e-off", ix))

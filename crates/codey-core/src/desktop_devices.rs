@@ -20,6 +20,10 @@ pub struct PairRequest {
 pub struct State {
     pub account: Option<remote::Status>,
     pub login: remote::Login,
+    #[serde(default)]
+    pub site_url: String,
+    #[serde(default)]
+    pub custom_site_url: Option<String>,
     pub requests: Vec<PairRequest>,
     pub invite_left: Option<Duration>,
     pub verified: usize,
@@ -38,6 +42,8 @@ impl State {
         Self {
             account: remote::status(),
             login: remote::login_status(),
+            site_url: remote::site_url(),
+            custom_site_url: remote::configured_site_url(),
             requests: peer::requests()
                 .into_iter()
                 .map(|r| PairRequest {
@@ -97,6 +103,10 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
             ));
         }
         "devices.login" => return Ok(json!(remote::start_login(true).await?)),
+        "devices.set_site_url" => {
+            let raw = params["url"].as_str();
+            return Ok(json!(remote::set_site_url(raw)?));
+        }
         "devices.complete_login" => {
             let code = arg("code")?;
             let state = arg("state")?;
@@ -112,7 +122,8 @@ async fn handle(method: &str, params: Value) -> Result<Value> {
         "devices.invite" => return Ok(json!(peer::new_invite())),
         "devices.script_command" => {
             let platform = serde_json::from_value(params["platform"].clone())?;
-            return Ok(serde_json::to_value(crate::script_connect::command(platform)?)?);
+            let srv = remote::status().map(|s| s.server).or_else(remote::configured_site_url);
+            return Ok(serde_json::to_value(crate::script_connect::command_for_server(platform, srv.as_deref())?)?);
         }
         "devices.latest_server_version" => {
             return Ok(json!(crate::server_updater::cached_latest_version().await));

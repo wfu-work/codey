@@ -511,6 +511,9 @@ pub fn devices() -> Vec<remote::Device> {
             version: None,
             self_update: false,
             server: false,
+            shared: false,
+            owner_name: None,
+            os: None,
         })
         .collect()
 }

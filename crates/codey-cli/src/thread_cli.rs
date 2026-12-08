@@ -40,10 +40,10 @@ pub const USAGE: &str = "usage:
 every command takes --device <name>: run it on that device instead of this one
   codey serve                                    run Codey here without a window
   codey service install|uninstall|status|stop    manage the background service
-  codey login [--force]                          sign in with your codeany.ai account
+  codey login [--server <url>] [--force]         sign in to your Codey relay server
   codey update                                   update a standalone server install
   codey pair <authorization code>                connect this machine to a device
-  codey link <relay url> <pairing code>          link this machine to your account
+  codey link <relay url> <pairing code>          link this machine (or --server <url> --code <code>)
   codey devices | send | fetch                   the other devices, and files to and from them
   codey mcp                                      these commands as MCP tools, on stdio";
 

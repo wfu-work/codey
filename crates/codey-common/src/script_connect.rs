@@ -1,6 +1,6 @@
-//! Commands copied from Settings to a server terminal. They carry no relay
-//! URL or secret: the installer sets up Codey on the server, then guides the
-//! user through signing in with their codeany.ai account via OAuth.
+//! Commands copied from Settings to a server terminal. They carry no secret:
+//! the installer sets up Codey on the server and guides the user through
+//! signing in against the configured self-hosted `codey-server`.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -18,36 +18,65 @@ pub struct ScriptCommand {
 }
 
 pub fn command(platform: Platform) -> Result<ScriptCommand> {
-    let cdn = url::Url::parse(&crate::paths::server_cdn())?;
+    let base = crate::paths::configured_site_url().unwrap_or_else(crate::paths::server_cdn);
+    command_for_base(platform, &base)
+}
+
+pub fn command_for_server(platform: Platform, server_url: Option<&str>) -> Result<ScriptCommand> {
+    let base = server_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(crate::paths::configured_site_url)
+        .unwrap_or_else(crate::paths::server_cdn);
+    command_for_base(platform, &base)
+}
+
+fn command_for_base(platform: Platform, raw_base: &str) -> Result<ScriptCommand> {
+    let parsed = url::Url::parse(raw_base)?;
     ensure!(
-        matches!(cdn.scheme(), "https" | "http")
-            && cdn.host().is_some()
-            && cdn.username().is_empty()
-            && cdn.password().is_none()
-            && cdn.query().is_none()
-            && cdn.fragment().is_none(),
-        "invalid installer CDN base URL"
+        matches!(parsed.scheme(), "https" | "http")
+            && parsed.host().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid installer server base URL"
     );
-    let cdn = cdn.as_str().trim_end_matches('/');
-    let custom = cdn != crate::paths::DEFAULT_SERVER_CDN;
+    let base = parsed.as_str().trim_end_matches('/');
+    let is_legacy_cdn = base == crate::paths::DEFAULT_SERVER_CDN;
     let command = match platform {
         Platform::Unix => {
-            let url = format!("{cdn}/scripts/headless-codeany/install.sh");
             let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-            let source = if custom { format!("CODEY_CDN={} ", quote(cdn)) } else { String::new() };
-            format!("curl -fsSL {} | {source}sh -s -- --login", quote(&url))
+            if is_legacy_cdn {
+                let url = format!("{base}/scripts/headless-codeany/install.sh");
+                format!("curl -fsSL {} | sh -s -- --login", quote(&url))
+            } else {
+                let url = format!("{base}/dl/install.sh");
+                format!("curl -fsSL {} | CODEY_SITE_URL={} sh -s -- --login", quote(&url), quote(base))
+            }
         }
         Platform::Windows => {
-            let url = format!("{cdn}/scripts/headless-codeany/install.ps1").replace('\'', "''");
-            let source = if custom { format!(" -PackageCdn '{}'", cdn.replace('\'', "''")) } else { String::new() };
-            format!(
-                "& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))){source} -Login"
+            if is_legacy_cdn {
+                let url = format!("{base}/scripts/headless-codeany/install.ps1").replace('\'', "''");
+                format!("& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))) -Login")
+            } else {
+                let url = format!("{base}/dl/install.ps1").replace('\'', "''");
+                let srv = base.replace('\'', "''");
+                format!("& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))) -Server '{srv}' -Login")
+            }
+        }
+        Platform::Agent => {
+            let skill_url = if is_legacy_cdn {
+                format!("{base}/skills/headless-codeany/SKILL.md")
+            } else {
+                format!("{base}/dl/SKILL.md")
+            };
+            crate::i18n::tf(
+                "Read and follow {url} to install and set up the Codey server on this machine, start the background service, and guide me through signing in.",
+                &[("url", skill_url)],
             )
         }
-        Platform::Agent => crate::i18n::tf(
-            "Read and follow {url} to install and set up the Codey server on this machine, start the background service, and guide me through signing in with my codeany.ai account.",
-            &[("url", format!("{cdn}/skills/headless-codeany/SKILL.md"))],
-        ),
     };
     Ok(ScriptCommand { command })
 }
@@ -57,22 +86,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_commands_use_oauth_login_without_relay_details() {
-        let unix = command(Platform::Unix).unwrap();
-        assert!(unix.command.contains("/scripts/headless-codeany/install.sh"));
+    fn self_hosted_install_commands_use_dl_endpoints_without_secrets() {
+        let unix = command_for_server(Platform::Unix, Some("https://codey.example.com")).unwrap();
+        assert!(unix.command.contains("https://codey.example.com/dl/install.sh"));
+        assert!(unix.command.contains("CODEY_SITE_URL='https://codey.example.com'"));
         assert!(unix.command.contains("--login"));
-        assert!(!unix.command.contains("nex"));
         assert!(!unix.command.contains("account_id"));
 
-        let win = command(Platform::Windows).unwrap();
-        assert!(win.command.contains("/scripts/headless-codeany/install.ps1"));
+        let win = command_for_server(Platform::Windows, Some("https://codey.example.com")).unwrap();
+        assert!(win.command.contains("https://codey.example.com/dl/install.ps1"));
+        assert!(win.command.contains("-Server 'https://codey.example.com'"));
         assert!(win.command.contains("-Login"));
-        assert!(!win.command.contains("nex"));
-        assert!(!win.command.contains("Enrollment"));
 
-        let agent = command(Platform::Agent).unwrap();
-        assert!(agent.command.contains("/skills/headless-codeany/SKILL.md"));
-        assert!(!agent.command.contains("nex"));
+        let agent = command_for_server(Platform::Agent, Some("https://codey.example.com")).unwrap();
+        assert!(agent.command.contains("https://codey.example.com/dl/SKILL.md"));
         assert!(!agent.command.contains("account_id"));
     }
 }

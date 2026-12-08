@@ -76,7 +76,7 @@ const INVITE_PREFIX: &str = "codeany1.";
 /// build (`~/.codey-dev`) uses the next port so both can run.
 pub const DEFAULT_PORT: u16 = 47430;
 /// The relay service that carries this protocol for paired devices.
-pub const E2E_SERVICE: &str = "codeany.e2e";
+pub const E2E_SERVICE: &str = "codey.e2e";
 
 const PATTERN_PAIRED: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 const PATTERN_REQUEST: &str = "Noise_IKpsk2_25519_ChaChaPoly_SHA256";
@@ -92,7 +92,7 @@ const MODE_TICKET: u8 = b'T';
 const MODE_ACCOUNT: u8 = b'A';
 const PATTERN_ACCOUNT: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
 /// The relay service that says this device hands out tickets.
-pub const DIRECT_SERVICE: &str = "codeany.direct";
+pub const DIRECT_SERVICE: &str = "codey.direct";
 /// 16 random bytes, then when it expires (unix seconds, big endian).
 const TICKET_LEN: usize = 24;
 /// How long a ticket lets an account device connect directly before it

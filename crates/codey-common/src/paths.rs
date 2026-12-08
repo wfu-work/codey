@@ -4,12 +4,93 @@
 use std::path::PathBuf;
 
 pub const DEFAULT_SERVER_CDN: &str = "https://cdn.codeany.ai";
+pub const DEFAULT_SITE_URL: &str = "http://127.0.0.1:8080";
 
 pub fn server_cdn() -> String {
     std::env::var("CODEY_CDN")
         .ok()
         .filter(|url| !url.is_empty())
+        .or_else(configured_site_url)
         .unwrap_or_else(|| DEFAULT_SERVER_CDN.into())
+}
+
+/// File storing the user's configured self-hosted `codey-server` base URL.
+pub fn site_url_path() -> PathBuf {
+    home().join("server_url")
+}
+
+/// Returns the explicitly configured self-hosted server URL (env `CODEY_SITE_URL`
+/// takes precedence over the persisted `server_url` file).
+pub fn configured_site_url() -> Option<String> {
+    if let Ok(url) = std::env::var("CODEY_SITE_URL") {
+        let trimmed = url.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let raw = std::fs::read_to_string(site_url_path()).ok()?;
+    let trimmed = raw.trim().trim_end_matches('/').to_string();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+/// Effective `codey-server` base URL used for `/connect/codey`, `/api/nex/exchange`,
+/// and remote installer scripts.
+pub fn site_url() -> String {
+    configured_site_url().unwrap_or_else(|| DEFAULT_SITE_URL.into())
+}
+
+/// Persists (or clears when `None`/empty) the self-hosted `codey-server` base URL.
+pub fn save_site_url(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    let path = site_url_path();
+    let trimmed = raw.map(|s| s.trim().trim_end_matches('/')).unwrap_or("");
+    if trimmed.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    let parsed = url::Url::parse(trimmed)?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some(),
+        "server URL must start with http:// or https://"
+    );
+    let normalized = parsed.as_str().trim_end_matches('/').to_string();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{normalized}\n"))?;
+    Ok(Some(normalized))
+}
+
+/// Detects a normalized OS key (`macos`, `windows`, `ubuntu`, `debian`, `arch`, `linux`)
+/// reported to `codey-server` so the console renders authentic OS icons.
+pub fn detect_os() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(release) = std::fs::read_to_string("/etc/os-release") {
+            let lower = release.to_lowercase();
+            if lower.contains("id=ubuntu") || lower.contains("id=\"ubuntu\"") {
+                return "ubuntu";
+            }
+            if lower.contains("id=debian") || lower.contains("id=\"debian\"") {
+                return "debian";
+            }
+            if lower.contains("id=arch") || lower.contains("id=\"arch\"") {
+                return "arch";
+            }
+        }
+        "linux"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "linux"
+    }
 }
 
 pub fn home() -> PathBuf {

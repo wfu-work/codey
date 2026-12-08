@@ -184,9 +184,9 @@ async fn serve_request(mut stream: DuplexStream, request: Value) -> Result<()> {
     }
     let target = match service {
         "agl" => agl_bridge::local_endpoint().await.map(|e| e.url()),
-        "codeany" => crate::sync::server_url().await,
-        crate::pty_host::SERVICE => crate::pty_host::server_url().await,
-        crate::browser_host::SERVICE => crate::browser_host::server_url().await,
+        "codey" | "codeany" => crate::sync::server_url().await,
+        crate::pty_host::SERVICE | "codeany.pty" => crate::pty_host::server_url().await,
+        crate::browser_host::SERVICE | "codeany.browser" => crate::browser_host::server_url().await,
         other => Err(anyhow!("unknown service '{other}'")),
     };
     let target = match target {

@@ -261,6 +261,10 @@ pub struct Settings {
     /// The last device action's failure.
     device_error: Option<String>,
     name_input: Option<Entity<InputState>>,
+    /// The self-hosted `codey-server` base URL input in Settings → Devices.
+    site_url_input: Option<Entity<InputState>>,
+    site_url_saved: bool,
+    site_url_error: Option<String>,
     /// The authorization code pasted to connect a device.
     auth_input: Option<Entity<InputState>>,
     /// The SSH server being added or changed, with its inputs.
@@ -381,6 +385,9 @@ impl Settings {
             busy: false,
             device_error: None,
             name_input: None,
+            site_url_input: None,
+            site_url_saved: false,
+            site_url_error: None,
             auth_input: None,
             ssh_form: None,
             ssh_error: None,
@@ -762,6 +769,17 @@ impl Render for Settings {
             let sub = on_enter(&input, window, cx, |this, _, cx| this.save_rename(cx));
             self._input_subscriptions.push(sub);
             self.name_input = Some(input);
+        }
+        if self.site_url_input.is_none() {
+            let initial = remote::configured_site_url().unwrap_or_else(remote::site_url);
+            let input = cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder("https://codey.example.com");
+                st.set_value(initial, window, cx);
+                st
+            });
+            let sub = on_enter(&input, window, cx, |this, _, cx| this.save_site_url(cx));
+            self._input_subscriptions.push(sub);
+            self.site_url_input = Some(input);
         }
         if self.auth_input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("codeany1.…"));

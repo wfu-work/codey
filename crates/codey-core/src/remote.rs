@@ -39,10 +39,10 @@ use crate::i18n::{t, tf};
 pub const SERVICE: &str = "agl";
 /// Present while a device shares its agents, even when it only lets paired
 /// devices in (and so exposes no plain `agl`).
-const HOST_MARKER: &str = "codeany.host";
+const HOST_MARKER: &str = "codey.host";
 /// Present on standalone headless server installs (`codey serve`).
-const SERVER_MARKER: &str = "codeany.server";
-const APP: &str = "codeany";
+const SERVER_MARKER: &str = "codey.server";
+const APP: &str = "codey";
 
 /// A WebSocket to a service, however it is carried.
 pub trait WsTransport:
@@ -392,11 +392,53 @@ fn link(server: String, credential: DeviceCredential, account: Option<String>, h
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ClaimErrorBody {
+    error: Option<String>,
+}
+
+/// Claim a one-time pairing code against `codey-server` (or any nex v1 relay),
+/// sending the detected OS key so the console renders the real OS icon.
+async fn claim_device(server: &str, code: &str, name: &str) -> Result<DeviceCredential> {
+    let base = server.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/devices/claim");
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .json(&serde_json::json!({
+            "code": code.trim(),
+            "device_name": name,
+            "app": APP,
+            "os": crate::paths::detect_os(),
+        }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| anyhow!("cannot reach relay server {base}: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return resp
+            .json::<DeviceCredential>()
+            .await
+            .map_err(|e| anyhow!("invalid device credential from {base}: {e}"));
+    }
+    let msg = resp
+        .json::<ClaimErrorBody>()
+        .await
+        .ok()
+        .and_then(|b| b.error)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+    if status.as_u16() == 404 {
+        anyhow::bail!(t("The invitation is invalid, used, or expired. Generate a new pairing code."));
+    }
+    anyhow::bail!("{msg}");
+}
+
 /// Register this machine using a pairing code. A running core takes over
 /// the account immediately; an offline install records it for first start.
 pub async fn join(server: &str, code: &str, online: bool) -> Result<String> {
     let name = device_name();
-    let credential = NexClient::claim(server, code.trim(), &name, Some(APP)).await?;
+    let credential = claim_device(server, code, &name).await?;
     let id = credential.device_id.clone();
     if online {
         link(server.to_string(), credential, None, true)?;
@@ -499,12 +541,7 @@ pub async fn enroll(server: &str, account_id: &str, code: &str) -> Result<String
             Err(err) => return Err(err),
         }
     }
-    let credential = match NexClient::claim(server, code, &device_name(), Some(APP)).await {
-        Err(err) if err.downcast_ref::<nex::ApiError>().is_some_and(|e| e.status == 404) => {
-            anyhow::bail!(t("The invitation is invalid, used, or expired. Generate a new command in Settings → Devices."));
-        }
-        result => result?,
-    };
+    let credential = claim_device(server, code, &device_name()).await?;
     let id = credential.device_id.clone();
     let install = || -> Result<()> {
         if credential.account_id != account_id {
@@ -648,7 +685,7 @@ fn stop_host() {
 /// this one holds, so a device paired by code and seen through the account
 /// shows as one.
 fn identity_service() -> String {
-    format!("codeany.id.{}", peer::peer_id(&peer::public_key()).trim_start_matches("peer:"))
+    format!("codey.id.{}", peer::peer_id(&peer::public_key()).trim_start_matches("peer:"))
 }
 
 async fn services() -> Result<Vec<ExposedService>> {
@@ -783,6 +820,15 @@ pub struct Device {
     /// Whether this device is a standalone headless Codey server (connected via script).
     #[serde(default)]
     pub server: bool,
+    /// Shared with the whole team on a self-hosted `codey-server`.
+    #[serde(default)]
+    pub shared: bool,
+    /// Owner display name for team-shared devices reported by `codey-server`.
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    /// Normalized operating system key (`macos`, `windows`, `ubuntu`, `debian`, `arch`, `linux`).
+    #[serde(default)]
+    pub os: Option<String>,
 }
 
 impl Device {
@@ -873,10 +919,65 @@ fn has_service(info: &DeviceInfo, name: &str) -> bool {
     info.services.iter().any(|s| s.name == name)
 }
 
+#[derive(Deserialize)]
+struct RelayDeviceListResponse {
+    devices: Vec<RelayDeviceInfo>,
+}
+
+#[derive(Deserialize)]
+struct RelayDeviceInfo {
+    id: String,
+    name: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    online: bool,
+    #[serde(default)]
+    services: Vec<nex::proto::ServiceInfo>,
+    #[serde(default)]
+    last_seen_at: Option<i64>,
+    #[serde(default)]
+    is_self: bool,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    owner_name: Option<String>,
+    #[serde(default)]
+    os: Option<String>,
+}
+
+fn has_relay_service(info: &RelayDeviceInfo, name: &str) -> bool {
+    info.services.iter().any(|s| s.name == name)
+}
+
+fn relay_direct_capable(info: &RelayDeviceInfo, peers: &[peer::Peer]) -> bool {
+    !info.is_self
+        && info.online
+        && (has_relay_service(info, peer::DIRECT_SERVICE) || has_relay_service(info, "codeany.direct"))
+        && !peers.iter().any(|p| !p.pending && p.nex_device_id.as_deref() == Some(info.id.as_str()))
+}
+
+async fn fetch_relay_devices(client: &NexClient) -> Result<Vec<RelayDeviceInfo>> {
+    let base = client.server().as_str().trim_end_matches('/');
+    let url = format!("{base}/v1/devices");
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&client.credential().device_token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("relay GET /v1/devices returned HTTP {}", status.as_u16());
+    }
+    let body: RelayDeviceListResponse = resp.json().await?;
+    Ok(body.devices)
+}
+
 /// Every device once: the account's, and the paired ones, merged.
 pub async fn devices() -> Result<Vec<Device>> {
     let relay = match client() {
-        Ok(client) => Some(agl_bridge::spawn(async move { client.devices().await }).await),
+        Ok(client) => Some(agl_bridge::spawn(async move { fetch_relay_devices(&client).await }).await),
         Err(_) => None,
     };
     let peers = peer::peers();
@@ -885,13 +986,15 @@ pub async fn devices() -> Result<Vec<Device>> {
     match relay {
         Some(Ok(list)) => {
             *REMOTE_STATE.direct_capable.lock().unwrap() =
-                list.iter().filter(|d| direct_capable(d, &peers)).map(|d| d.id.clone()).collect();
+                list.iter().filter(|d| relay_direct_capable(d, &peers)).map(|d| d.id.clone()).collect();
             for info in list {
                 let peer = peers
                     .iter()
                     .find(|p| {
+                        let pid = p.id().trim_start_matches("peer:").to_string();
                         p.nex_device_id.as_deref() == Some(info.id.as_str())
-                            || has_service(&info, &format!("codeany.id.{}", p.id().trim_start_matches("peer:")))
+                            || has_relay_service(&info, &format!("codey.id.{pid}"))
+                            || has_relay_service(&info, &format!("codeany.id.{pid}"))
                     })
                     .cloned();
                 if let Some(p) = &peer {
@@ -901,7 +1004,9 @@ pub async fn devices() -> Result<Vec<Device>> {
                     }
                 }
                 let paired = peer.as_ref().is_some_and(|p| !p.pending);
-                let shares = has_service(&info, SERVICE) || has_service(&info, HOST_MARKER);
+                let shares = has_relay_service(&info, SERVICE)
+                    || has_relay_service(&info, HOST_MARKER)
+                    || has_relay_service(&info, "codeany.host");
                 // A paired device answers by its key, any other by its ticket.
                 let direct = match &peer {
                     Some(p) => peer::direct_status(&p.public_key),
@@ -922,7 +1027,10 @@ pub async fn devices() -> Result<Vec<Device>> {
                 };
                 let server = if info.is_self {
                     !cfg!(feature = "app")
-                } else if has_service(&info, SERVER_MARKER) || self_update {
+                } else if has_relay_service(&info, SERVER_MARKER)
+                    || has_relay_service(&info, "codeany.server")
+                    || self_update
+                {
                     peer::mark_server(&info.id);
                     true
                 } else if info.online && version.is_some() {
@@ -932,7 +1040,7 @@ pub async fn devices() -> Result<Vec<Device>> {
                     peer::is_known_server(&info.id)
                 };
                 out.push(Device {
-                    requires_pairing: info.online && shares && !has_service(&info, SERVICE) && !paired && !info.is_self,
+                    requires_pairing: info.online && shares && !has_relay_service(&info, SERVICE) && !paired && !info.is_self,
                     direct,
                     relay_rtt: relay_rtt(&info.id),
                     id: info.id.clone(),
@@ -948,6 +1056,9 @@ pub async fn devices() -> Result<Vec<Device>> {
                     version,
                     self_update,
                     server,
+                    shared: info.shared,
+                    owner_name: info.owner_name.filter(|s| !s.is_empty()),
+                    os: info.os.filter(|s| !s.is_empty()),
                 });
             }
         }
@@ -972,6 +1083,9 @@ pub async fn devices() -> Result<Vec<Device>> {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             self_update: crate::server_updater::can_self_update(),
             server: !cfg!(feature = "app"),
+            shared: false,
+            owner_name: None,
+            os: Some(crate::paths::detect_os().into()),
         });
     }
     for p in peers.into_iter().filter(|p| !matched.contains(&p.public_key)) {
@@ -1004,6 +1118,9 @@ pub async fn devices() -> Result<Vec<Device>> {
             version,
             self_update,
             server,
+            shared: false,
+            owner_name: None,
+            os: None,
         });
     }
     *REMOTE_STATE.devices.lock().unwrap() = out.clone();
@@ -1104,16 +1221,51 @@ pub async fn connect(device: &str, service: &str) -> Result<Ws> {
     Ok(Box::new(ws))
 }
 
-/// `codey link <server> <code>`: link this machine to the account, for
-/// `codey serve` ([`crate::serve`]) to share it.
+/// `codey link <server> <code>` or `codey link --server <server> --code <code>`:
+/// link this machine to the self-hosted `codey-server`, for `codey serve` to share it.
 pub fn serve_cli(args: &[String]) -> i32 {
-    let [command, server, code] = args else {
-        eprintln!("usage: codey link <relay url> <pairing code>");
+    let usage = "usage: codey link <relay url> <pairing code>\n       codey link --server <relay url> --code <pairing code>";
+    if args.first().map(String::as_str) != Some("link") {
         return 2;
+    }
+    let mut server: Option<String> = None;
+    let mut code: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--server" | "-s" => {
+                i += 1;
+                if i < args.len() { server = Some(args[i].clone()); } else { eprintln!("{usage}"); return 2; }
+            }
+            "--code" | "-c" => {
+                i += 1;
+                if i < args.len() { code = Some(args[i].clone()); } else { eprintln!("{usage}"); return 2; }
+            }
+            "-h" | "--help" => {
+                println!("{usage}");
+                return 0;
+            }
+            other if other.starts_with("--server=") => {
+                server = Some(other.trim_start_matches("--server=").to_string());
+            }
+            other if other.starts_with("--code=") => {
+                code = Some(other.trim_start_matches("--code=").to_string());
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let (server, code) = match (server, code, positional.as_slice()) {
+        (Some(s), Some(c), []) => (s, c),
+        (None, None, [s, c]) => (s.clone(), c.clone()),
+        _ => {
+            eprintln!("{usage}");
+            return 2;
+        }
     };
-    if command != "link" { return 2; }
     let result = match crate::serve::lock() {
-        Ok(_lock) => agl_bridge::runtime().block_on(join(server, code, false)),
+        Ok(_lock) => agl_bridge::runtime().block_on(join(&server, &code, false)),
         Err(_) => crate::device_cli::desktop_call("devices.join", serde_json::json!({ "server": server, "code": code }))
             .and_then(|value| Ok(serde_json::from_value(value)?)),
     };
@@ -1123,27 +1275,30 @@ pub fn serve_cli(args: &[String]) -> i32 {
     }
 }
 
-// ---- "Sign in with codeany.ai" ------------------------------------------
+// ---- Self-hosted `codey-server` browser loopback sign-in -------------------
 //
-// The same OAuth-style loopback sign-in Termany uses: codeany.ai's
-// /connect/codeany page only sends its link code back to a loopback callback
-// (`http://127.0.0.1:PORT/api/nex/login/callback`), so Codey serves that
-// callback itself for the few minutes a sign-in takes, then trades code +
-// state for a device credential in the user's account at POST
-// /api/nex/exchange. The code is useless without the state, which never
-// leaves this process.
+// `codey-server`'s `/connect/codey` page sends its link code back to a
+// loopback callback (`http://127.0.0.1:PORT/api/nex/login/callback`), so Codey
+// serves that callback locally and exchanges code + state at POST
+// `/api/nex/exchange`.
 
 const CALLBACK_PATH: &str = "/api/nex/login/callback";
 const LOGIN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// codeany.ai, or `CODEY_SITE_URL` for a local site.
-fn site_url() -> String {
-    std::env::var("CODEY_SITE_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| "https://codeany.ai".into())
-        .trim_end_matches('/')
-        .to_string()
+/// Active `codey-server` URL (`CODEY_SITE_URL` env > saved `server_url` > default).
+pub fn site_url() -> String {
+    crate::paths::site_url()
+}
+
+/// Explicitly saved or env-configured self-hosted server URL, if any.
+pub fn configured_site_url() -> Option<String> {
+    crate::paths::configured_site_url()
+}
+
+/// Persist (or clear) the self-hosted `codey-server` URL and return the effective URL.
+pub fn set_site_url(raw: Option<&str>) -> Result<String> {
+    crate::paths::save_site_url(raw)?;
+    Ok(site_url())
 }
 
 /// Where a browser sign-in stands.
@@ -1179,11 +1334,12 @@ pub async fn start_login(host: bool) -> Result<String> {
         async move {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
             let port = listener.local_addr()?.port();
-            let mut url = url::Url::parse(&format!("{}/connect/codeany", site_url()))?;
+            let mut url = url::Url::parse(&format!("{}/connect/codey", site_url()))?;
             url.query_pairs_mut()
                 .append_pair("callback", &format!("http://127.0.0.1:{port}{CALLBACK_PATH}"))
                 .append_pair("state", &state)
-                .append_pair("device", &name);
+                .append_pair("device", &name)
+                .append_pair("os", crate::paths::detect_os());
             anyhow::Ok((url.to_string(), listener))
         }
     })
@@ -1272,28 +1428,29 @@ struct ExchangeData {
 }
 
 async fn exchange(code: &str, state: &str) -> Result<(String, DeviceCredential, Option<String>)> {
+    let base = site_url();
     let resp = reqwest::Client::new()
-        .post(format!("{}/api/nex/exchange", site_url()))
+        .post(format!("{base}/api/nex/exchange"))
         .json(&serde_json::json!({ "code": code, "state": state }))
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| anyhow!("cannot reach codeany.ai: {e}"))?;
+        .map_err(|e| anyhow!("cannot reach Codey server ({base}): {e}"))?;
     let status = resp.status();
     let body: Option<ExchangeBody> = resp.json().await.ok();
     let body = match body {
         Some(body) if status.is_success() && body.code == Some(0) => body,
         Some(ExchangeBody { message: Some(message), .. }) if !message.is_empty() => anyhow::bail!(message),
-        _ => anyhow::bail!("codeany.ai answered HTTP {}", status.as_u16()),
+        _ => anyhow::bail!("Codey server ({base}) answered HTTP {}", status.as_u16()),
     };
-    let data = body.data.ok_or_else(|| anyhow!("codeany.ai returned no credential"))?;
+    let data = body.data.ok_or_else(|| anyhow!("Codey server returned no credential"))?;
     match (data.server, data.credential) {
         (Some(server), Some(credential))
             if !credential.device_id.is_empty() && !credential.device_token.is_empty() =>
         {
             Ok((server, credential, data.account.filter(|a| !a.is_empty())))
         }
-        _ => anyhow::bail!("codeany.ai returned an incomplete credential"),
+        _ => anyhow::bail!("Codey server returned an incomplete credential"),
     }
 }
 
@@ -1459,22 +1616,43 @@ fn spawn_terminal_line_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> 
     rx
 }
 
-/// `codey login [--force]`: sign this machine in with a codeany.ai account
-/// through OAuth, supporting both local browser loopback and remote terminal paste.
+/// `codey login [--server <url>] [--force]`: sign this machine in to a
+/// self-hosted `codey-server` through `/connect/codey` OAuth loopback.
 pub fn login_cli(args: &[String]) -> i32 {
     let mut force = false;
-    for arg in args.iter().skip(1) {
-        match arg.as_str() {
+    let mut server_opt: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
             "--force" | "-f" => force = true,
+            "--server" | "-s" => {
+                i += 1;
+                if i < args.len() {
+                    server_opt = Some(args[i].clone());
+                } else {
+                    eprintln!("codey: --server requires a URL\nusage: codey login [--server <url>] [--force]");
+                    return 2;
+                }
+            }
+            other if other.starts_with("--server=") => {
+                server_opt = Some(other.trim_start_matches("--server=").to_string());
+            }
             "-h" | "--help" => {
-                println!("usage: codey login [--force]\n\nSign in with your codeany.ai account to connect this machine.");
+                println!("usage: codey login [--server <url>] [--force]\n\nSign in to your Codey relay server to connect this machine.");
                 return 0;
             }
             other => {
-                eprintln!("codey: unknown option '{other}'\nusage: codey login [--force]");
+                eprintln!("codey: unknown option '{other}'\nusage: codey login [--server <url>] [--force]");
                 return 2;
             }
         }
+        i += 1;
+    }
+    if let Some(srv) = server_opt
+        && let Err(err) = set_site_url(Some(&srv))
+    {
+        eprintln!("codey: invalid --server URL: {err}");
+        return 2;
     }
     match agl_bridge::runtime().block_on(run_login_cli(force)) {
         Ok(()) => 0,
@@ -1535,15 +1713,16 @@ async fn run_login_cli(force: bool) -> Result<()> {
     let name = device_name();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let mut url = url::Url::parse(&format!("{}/connect/codeany", site_url()))?;
+    let mut url = url::Url::parse(&format!("{}/connect/codey", site_url()))?;
     url.query_pairs_mut()
         .append_pair("callback", &format!("http://127.0.0.1:{port}{CALLBACK_PATH}"))
         .append_pair("state", &state)
-        .append_pair("device", &name);
+        .append_pair("device", &name)
+        .append_pair("os", crate::paths::detect_os());
     let auth_url = url.to_string();
 
-    println!("\nOpen this URL in your browser to sign in with codeany.ai:\n\n  {auth_url}\n");
-    println!("Sign in with the same codeany.ai account used on your desktop app.");
+    println!("\nOpen this URL in your browser to sign in to Codey Server ({}):\n\n  {auth_url}\n", site_url());
+    println!("Sign in with the same account used on your Codey desktop app.");
     println!("If this is a remote server without a local browser, approve access in your");
     println!("computer's browser, then paste the redirected URL (or code) here and press Enter:");
     use std::io::Write as _;
@@ -1691,6 +1870,9 @@ mod login_tests {
             version: None,
             self_update: false,
             server: false,
+            shared: false,
+            owner_name: None,
+            os: None,
         };
         state.set_devices(vec![mk_device("acct", true), mk_device("local", false)]);
         assert_eq!(state.cached_devices().len(), 2);

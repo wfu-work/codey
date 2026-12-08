@@ -53,7 +53,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use url::{Host, Url};
 
 /// The service another device asks for over peer/relay/SSH.
-pub const SERVICE: &str = "codeany.browser";
+pub const SERVICE: &str = "codey.browser";
 
 /// Dev-server ports surfaced on the remote Browser start page.
 const DEV_PORTS: &[u16] = &[3000, 3001, 4000, 4200, 4321, 5000, 5173, 5174, 8000, 8080, 8787, 8888];

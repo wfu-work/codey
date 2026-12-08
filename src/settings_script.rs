@@ -46,7 +46,7 @@ impl Settings {
                 hint.into(),
                 Button::new("script-sign-in")
                     .primary()
-                    .app_label(if pending { t("Open the browser again") } else { t("Sign in with codeany.ai") })
+                    .app_label(if pending { t("Open the browser again") } else { t("Sign in to Codey Server") })
                     .on_click(cx.listener(|this, _, _, cx| this.sign_in_browser(cx))),
                 cx,
             )
@@ -55,7 +55,12 @@ impl Settings {
 
         let platform = self.script_platform;
         let copied = self.script_copy.is_some();
-        let command = crate::script_connect::command(platform);
+        let active_server = state
+            .account
+            .as_ref()
+            .map(|a| a.server.as_str())
+            .or(state.custom_site_url.as_deref());
+        let command = crate::script_connect::command_for_server(platform, active_server);
 
         let tab_bar = div()
             .flex()

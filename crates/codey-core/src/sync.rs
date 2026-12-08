@@ -48,7 +48,7 @@ use crate::{
 
 type WorktreeCheckout = (std::path::PathBuf, Worktree);
 
-pub const SERVICE: &str = "codeany";
+pub const SERVICE: &str = "codey";
 const POLL: Duration = Duration::from_secs(6);
 
 /// What changed about a thread, cheaply.

@@ -74,9 +74,9 @@ Ensure `codey serve` is running and stays running across logins/reboots.
   & $bin service probe
   ```
 
-## Step 4: Sign In with `codeany.ai`
+## Step 4: Sign In to Codey Server
 
-`codey login` performs an interactive OAuth sign-in. It prints an authorization URL, tries to open a local browser, and waits for **either** a loopback callback (on a machine with a browser) **or** the user pasting the redirected URL / authorization code into stdin (on a headless remote server).
+`codey login` performs an interactive OAuth sign-in against your configured Codey server (`CODEY_SITE_URL` or `--server <url>`). It prints an authorization URL, tries to open a local browser, and waits for **either** a loopback callback (on a machine with a browser) **or** the user pasting the redirected URL / authorization code into stdin (on a headless remote server).
 
 **Important for AI Agents:**
 1. Do **not** run `codey login` as a blocking command without surfacing its output to the user — it will wait for OAuth completion until it times out.
@@ -84,14 +84,14 @@ Ensure `codey serve` is running and stays running across logins/reboots.
    - Linux / macOS: `"${HOME}/.local/bin/codey" login`
    - Windows: `& (Join-Path $env:LOCALAPPDATA 'Codey\bin\codey.exe') login`
 3. Check its initial output:
-   - If it prints `Already signed in to codeany.ai (...)` and exits with code `0`, this machine is already connected! Ask the user if they want to switch accounts (`codey login --force`), otherwise skip to Step 5.
-   - Otherwise, it will print a link starting with `https://codeany.ai/connect/codeany?...`.
+   - If it prints `Already signed in` and exits with code `0`, this machine is already connected! Ask the user if they want to switch accounts (`codey login --force`), otherwise skip to Step 5.
+   - Otherwise, it will print a link pointing to `<server>/connect/codey?...`.
 4. Send that exact URL to the user and ask them to:
-   - Open the URL in their browser and sign in with the **same `codeany.ai` account** used in their Codey Desktop app.
+   - Open the URL in their browser and sign in with the **same Codey account** used in their Codey Desktop app.
    - If they approved it in a browser on this same machine, sign-in completes automatically.
    - If this is a remote headless server without a local browser, the browser will redirect to `http://127.0.0.1:...` (which will fail to load on their local machine — that is expected). Ask the user to copy and paste that redirected URL (or the authorization code) back to you.
 5. When the user sends the redirected URL or code, write it (followed by a newline) to the running `codey login` process's stdin.
-6. Confirm `codey login` prints `Signed in to codeany.ai ...` and exits with code `0`.
+6. Confirm `codey login` prints `Signed in` and exits with code `0`.
 
 ## Step 5: Verify and Report
 

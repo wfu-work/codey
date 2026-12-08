@@ -345,7 +345,7 @@ fn now_epoch_secs() -> u64 {
 }
 
 /// The service another device asks for.
-pub const SERVICE: &str = "codeany.pty";
+pub const SERVICE: &str = "codey.pty";
 
 /// Encapsulated runtime state for the PTY host (local WebSocket URL and
 /// persistent mux session revision clock). Can be instantiated standalone in tests.

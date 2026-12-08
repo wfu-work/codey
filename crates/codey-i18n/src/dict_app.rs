@@ -3,6 +3,15 @@
 //! The app shell: menus, the workspace window and Settings.
 
 pub const ZH_CN: &[(&str, &str)] = &[
+    ("Relay server URL", "自托管服务器地址"),
+    ("Sign in to Codey Server", "登录 Codey 服务器"),
+    ("Enter your self-hosted codey-server URL (e.g. https://codey.example.com).", "填写自托管 codey-server 地址（例如 https://codey.example.com）。"),
+    ("Saved. Browser sign-in and remote install scripts will use this server.", "已保存。浏览器登录与远程安装脚本均会使用此服务器。"),
+    ("Connected to {url}. Sign out to switch servers.", "已连接至 {url}，退出登录后可切换服务器。"),
+    ("Saved", "已保存"),
+    ("Team shared", "团队共享"),
+    ("Team shared · {owner}", "团队共享 · {owner}"),
+    ("Read and follow {url} to install and set up the Codey server on this machine, start the background service, and guide me through signing in.", "请阅读并按照 {url} 中的说明，在这台设备上安装并配置 Codey 服务端，启动后台服务，并引导我完成登录。"),
     ("Shared devices", "共享设备"),
     ("Multi-device sync", "多端同步"),
     ("Devices connected through your account or paired with an authorization code.", "通过你的账号或授权码接入的设备。"),
