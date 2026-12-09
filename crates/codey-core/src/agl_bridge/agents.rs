@@ -156,6 +156,19 @@ pub struct AgentUpdate {
     pub available: bool,
 }
 
+/// Built-in upstream `agl` agents intentionally hidden from Codey.
+pub const HIDDEN_BUILTIN_AGENTS: &[&str] = &["kiro", "kimi", "droid", "omp", "cursor"];
+
+/// Whether `id` is one of the hidden built-in upstream agents.
+pub fn is_hidden_builtin_agent(id: &str) -> bool {
+    HIDDEN_BUILTIN_AGENTS.contains(&id)
+}
+
+/// Remove hidden built-in upstream agents from a detected agent list.
+pub fn filter_visible_agents(agents: &mut Vec<AgentInfo>) {
+    agents.retain(|agent| !is_hidden_builtin_agent(&agent.id));
+}
+
 pub fn builtin_agent_ids() -> &'static std::collections::HashSet<String> {
     static IDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
     IDS.get_or_init(|| {

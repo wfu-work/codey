@@ -405,7 +405,17 @@ impl Settings {
         }
         let theme = cx.theme().clone();
         let status = match &result {
-            Some(Ok(agents)) => tf("Detected {n} agents", &[("n", agents.iter().filter(|agent| agent.available).count().to_string())]),
+            Some(Ok(agents)) => tf(
+                "Detected {n} agents",
+                &[(
+                    "n",
+                    agents
+                        .iter()
+                        .filter(|agent| agent.available && !crate::agl_bridge::is_hidden_builtin_agent(&agent.id))
+                        .count()
+                        .to_string(),
+                )],
+            ),
             Some(Err(err)) => crate::agent_panel::display_error(err).to_string(),
             None => t("Detecting agents…").to_owned(),
         };
@@ -423,9 +433,9 @@ impl Settings {
                         panel.update(cx, |panel, cx| panel.load_device_agents(retry_machine.clone(), true, cx)).ok();
                         cx.notify();
                     }))));
-        if let Some(Ok(mut agents)) = result
-            && !agents.is_empty()
-        {
+        if let Some(Ok(mut agents)) = result {
+            crate::agl_bridge::filter_visible_agents(&mut agents);
+            if !agents.is_empty() {
             agents.sort_by_key(|agent| {
                 let builtin = crate::agl_bridge::builtin_agent_ids().contains(&agent.id);
                 (builtin, builtin && !agent.available)
@@ -488,6 +498,7 @@ impl Settings {
                 })),
                 cx,
             ));
+            }
         }
         section.into_any_element()
     }
@@ -513,7 +524,11 @@ impl Settings {
         let (status, status_color) = match &result {
             Some(Ok(_)) if checking_updates => (t("Checking for updates…").to_string(), theme.muted_foreground),
             Some(Ok(agents)) => {
-                let count = agents.iter().filter(|agent| agent.available).count().to_string();
+                let count = agents
+                    .iter()
+                    .filter(|agent| agent.available && !crate::agl_bridge::is_hidden_builtin_agent(&agent.id))
+                    .count()
+                    .to_string();
                 (tf("Detected {n} agents", &[("n", count)]), theme.muted_foreground)
             }
             Some(Err(_)) => (t("Agents unavailable").to_string(), theme.danger),
@@ -554,7 +569,10 @@ impl Settings {
             .child(toolbar)
             .children(draft);
         let mut agents = match result {
-            Some(Ok(agents)) => agents,
+            Some(Ok(mut agents)) => {
+                crate::agl_bridge::filter_visible_agents(&mut agents);
+                agents
+            }
             Some(Err(err)) => {
                 return section
                     .child(
@@ -858,7 +876,6 @@ impl Settings {
                     ("ACP", Protocol::Acp),
                     ("Claude Code", Protocol::Claude),
                     ("Codex", Protocol::Codex),
-                    ("Cursor Agent", Protocol::Cursor),
                     ("Pi", Protocol::Pi),
                 ];
                 let name = protocols.iter().find(|(_, protocol)| *protocol == selected)

@@ -241,6 +241,7 @@ impl Backend {
         let call = self.call("agents.list", json!({}));
         async move {
             let mut agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
+            filter_visible_agents(&mut agents);
             if local {
                 for agent in &mut agents {
                     enrich_agent_install(agent, cfg!(windows));
@@ -259,6 +260,7 @@ impl Backend {
             let agents: Vec<AgentInfo> = serde_json::from_value(call.await?)?;
             Ok(agents
                 .into_iter()
+                .filter(|agent| !is_hidden_builtin_agent(&agent.id))
                 .map(|agent| (agent.id, AgentUpdate { latest: agent.latest_version, available: agent.update.as_deref() == Some("available") }))
                 .collect())
         }

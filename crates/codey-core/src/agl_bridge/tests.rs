@@ -511,4 +511,42 @@ mod antigravity_compat_tests {
         )));
         assert!(!agent_is_desktop_only(&mock_agent("antigravity", false, "not-found", None)));
     }
+
+    #[test]
+    fn filter_visible_agents_hides_removed_builtins_and_keeps_supported_ones() {
+        let mut agents = vec![
+            mock_agent("claude", true, "ready", None),
+            mock_agent("codex", true, "ready", None),
+            mock_agent("gemini", true, "ready", None),
+            mock_agent("antigravity", true, "ready", None),
+            mock_agent("openclaw", true, "ready", None),
+            mock_agent("kiro", false, "not-found", None),
+            mock_agent("opencode", false, "not-found", None),
+            mock_agent("kimi", false, "not-found", None),
+            mock_agent("grok", false, "not-found", None),
+            mock_agent("droid", false, "not-found", None),
+            mock_agent("hermes", false, "not-found", None),
+            mock_agent("omp", false, "not-found", None),
+            mock_agent("cursor", false, "not-found", None),
+            mock_agent("pi", false, "not-found", None),
+            mock_agent("custom-acp", true, "ready", None),
+        ];
+        filter_visible_agents(&mut agents);
+        let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude",
+                "codex",
+                "gemini",
+                "antigravity",
+                "openclaw",
+                "opencode",
+                "grok",
+                "hermes",
+                "pi",
+                "custom-acp",
+            ],
+        );
+    }
 }

@@ -672,6 +672,9 @@ pub fn list_peers_tool(device: Option<&str>) -> Result<String> {
     }
     let cfg = agl::config::Config::load().unwrap_or_default();
     for def in agl::agents::registry(&cfg) {
+        if codey_core::agl_bridge::is_hidden_builtin_agent(&def.id) {
+            continue;
+        }
         peers.push(json!({
             "kind": "agent",
             "id": def.id,
