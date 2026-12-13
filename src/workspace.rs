@@ -201,6 +201,7 @@ pub struct Workspace {
     sidebar_view: Entity<crate::panel_views::SidebarView>,
     settings: Entity<crate::settings::Settings>,
     settings_open: bool,
+    settings_epoch: u64,
     usage_panel: Entity<crate::usage_panel::UsagePanel>,
     file_tree: Entity<FileTree>,
     surfaces: Entity<SurfaceHost>,
@@ -468,6 +469,7 @@ impl Workspace {
             main_window,
             settings,
             settings_open: false,
+            settings_epoch: 0,
             usage_panel: cx.new(|cx| crate::usage_panel::UsagePanel::new(&agent_panel, cx)),
             chat_view: cx.new(|cx| crate::panel_views::ChatView::new(agent_panel.clone(), cx)),
             sidebar_view: cx.new(|cx| crate::panel_views::SidebarView::new(agent_panel.clone(), terminal_workspace.clone(), cx)),
@@ -917,10 +919,49 @@ impl Render for Workspace {
         let surfaces_visible = self.surfaces.read(cx).is_visible();
         // Expanded, the panel takes the conversation's place.
         let expanded = self.surfaces.read(cx).is_expanded();
+        let surfaces_webview = self.surfaces.read(cx).has_native_webview();
         let inset = window_paddings(window);
         let width = window.viewport_size().width - inset.left - inset.right;
         let sidebar_min = self.sidebar_min_width(cx);
         let (sidebar_width, surfaces_width) = self.side_widths(width, surfaces_visible, sidebar_min);
+        let dragging_panels = cx.has_active_drag();
+
+        let sidebar_target = if self.show_sidebar { sidebar_width } else { px(0.) };
+        let animated_sidebar_w = gpui_kit::base::spring(
+            "workspace-sidebar-width",
+            sidebar_target,
+            crate::motion::tokens::SPRING_SMOOTH.with_travel(!dragging_panels),
+            window,
+            cx,
+        );
+        let sidebar_inner_w = if self.show_sidebar {
+            sidebar_width
+        } else {
+            self.sidebar_width.max(sidebar_min)
+        };
+        let render_sidebar_panel = self.show_sidebar || animated_sidebar_w > px(0.5);
+
+        let surfaces_target = if surfaces_visible && !expanded {
+            surfaces_width
+        } else {
+            px(0.)
+        };
+        let animated_surfaces_w = gpui_kit::base::spring(
+            "workspace-surfaces-width",
+            surfaces_target,
+            crate::motion::tokens::SPRING_SMOOTH
+                .with_travel(!dragging_panels && !surfaces_webview && !expanded),
+            window,
+            cx,
+        );
+        let surfaces_inner_w = if surfaces_visible && surfaces_width > px(0.) {
+            surfaces_width
+        } else {
+            self.surfaces_width.max(px(260.))
+        };
+        let render_surfaces_panel = !expanded
+            && (surfaces_visible || (!surfaces_webview && animated_surfaces_w > px(0.5)));
+
         let main = div()
             .id("workspace-panels")
             .size_full()
@@ -933,19 +974,43 @@ impl Render for Workspace {
                     cx,
                 );
             }))
-            .when(self.show_sidebar, |main| {
+            .when(render_sidebar_panel, |main| {
                 main.child(
-                    div().relative().flex_none().w(sidebar_width).h_full()
-                        .child(self.render_sidebar(reserve_window_buttons, cx))
-                        .child(Self::panel_divider(PanelDivider::Sidebar, cx)),
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(animated_sidebar_w)
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(sidebar_inner_w)
+                                .h_full()
+                                .child(self.render_sidebar(reserve_window_buttons, window, cx)),
+                        )
+                        .when(self.show_sidebar, |this| {
+                            this.child(Self::panel_divider(PanelDivider::Sidebar, cx))
+                        }),
                 )
             })
             .when(!expanded, |main| main.child(center))
-            .when(surfaces_visible && !expanded, |main| {
+            .when(render_surfaces_panel, |main| {
                 main.child(
-                    div().relative().flex_none().w(surfaces_width).h_full()
-                        .child(self.surfaces.clone())
-                        .child(Self::panel_divider(PanelDivider::Surfaces, cx)),
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(animated_surfaces_w)
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(surfaces_inner_w)
+                                .h_full()
+                                .child(self.surfaces.clone()),
+                        )
+                        .when(surfaces_visible, |this| {
+                            this.child(Self::panel_divider(PanelDivider::Surfaces, cx))
+                        }),
                 )
             })
             .when(expanded, |main| main.child(div().flex_1().min_w_0().h_full().child(self.surfaces.clone())));
@@ -998,7 +1063,12 @@ impl Render for Workspace {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(div().flex_1().min_h_0().child(if self.settings_open {
-                self.settings.clone().into_any_element()
+                use crate::motion::MotionExt as _;
+                div()
+                    .size_full()
+                    .child(self.settings.clone())
+                    .enter_slide_y(("settings-open", self.settings_epoch), crate::motion::tokens::SLIDE_CONTENT_Y)
+                    .into_any_element()
             } else {
                 main.into_any_element()
             }))

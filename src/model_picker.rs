@@ -387,9 +387,22 @@ impl ModelPicker {
         cx.notify();
     }
 
-    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let rail_button = |id: SharedString, selected: bool, child: AnyElement| {
+        let selected_agent_ix = match &self.tab {
+            Tab::Agent(id) => self.agents.iter().position(|a| a.id == *id),
+            Tab::Favorites => None,
+        };
+        let track = crate::motion::SlidingTrack::new(
+            "model-picker-agent-rail",
+            crate::motion::SlidingAxis::Vertical,
+            selected_agent_ix,
+            window,
+            cx,
+        );
+        let track_ready = track.is_ready();
+
+        let rail_button = |id: SharedString, selected: bool, show_static_indicator: bool, child: AnyElement| {
             div()
                 .id(id)
                 .relative()
@@ -401,10 +414,10 @@ impl ModelPicker {
                 .justify_center()
                 .rounded_lg()
                 .cursor_pointer()
-                .when(selected, |this| this.bg(theme.list_active))
+                .when(selected && show_static_indicator, |this| this.bg(theme.list_active))
                 .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
                 .child(child)
-                .when(selected, |this| {
+                .when(selected && show_static_indicator, |this| {
                     this.child(
                         div()
                             .absolute()
@@ -421,29 +434,40 @@ impl ModelPicker {
         let divider = || div().flex_none().w(px(32.)).h(px(0.5)).bg(theme.border.opacity(0.45));
         // Favorites stay on top and settings at the bottom; the agents
         // between them scroll when they don't fit.
-        let mut agents = div()
+        let mut agent_rows = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(track.pill(theme.list_active, None, px(8.)))
+            .children(track.vertical_bar(theme.primary, px(3.), px(0.), px(10.)));
+        for (ix, agent) in self.agents.iter().enumerate() {
+            let id = agent.id.clone();
+            let selected = self.tab == Tab::Agent(id.clone());
+            agent_rows = agent_rows.child(
+                track.observe_item(
+                    ix,
+                    rail_button(
+                        format!("rail-{id}").into(),
+                        selected,
+                        !track_ready,
+                        agent_icon(&id, px(24.), cx),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_tab(Tab::Agent(id.clone()), cx)
+                    })),
+                ),
+            );
+        }
+        let agents = div()
             .id("model-picker-agents")
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.));
-        for agent in &self.agents {
-            let id = agent.id.clone();
-            agents = agents.child(
-                rail_button(
-                    format!("rail-{id}").into(),
-                    self.tab == Tab::Agent(id.clone()),
-                    agent_icon(&id, px(24.), cx),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_tab(Tab::Agent(id.clone()), cx)
-                })),
-            );
-        }
+            .child(track.observe_container(agent_rows));
         div()
             .id("model-picker-rail")
             .w(px(56.))
@@ -460,6 +484,7 @@ impl ModelPicker {
                 rail_button(
                     "rail-favorites".into(),
                     self.tab == Tab::Favorites,
+                    true,
                     Icon::new(IconName::Star)
                         .size(ICON)
                         .text_color(theme.foreground)
@@ -752,7 +777,7 @@ impl ModelPicker {
 }
 
 impl Render for ModelPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (rows, folded) = self.rows(cx);
         let reasoning = self.render_reasoning(&rows, cx);
@@ -876,7 +901,7 @@ impl Render for ModelPicker {
             .w(px(700.))
             .h(px(400.))
             .flex()
-            .child(self.render_rail(cx))
+            .child(self.render_rail(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -907,7 +932,14 @@ impl Render for ModelPicker {
                                     ),
                             ),
                     )
-                    .child(list),
+                    .child({
+                        use crate::motion::MotionExt as _;
+                        let tab_key: SharedString = match &self.tab {
+                            Tab::Favorites => "model-tab-favorites".into(),
+                            Tab::Agent(id) => format!("model-tab-{id}").into(),
+                        };
+                        list.enter_fade(tab_key)
+                    }),
             )
             .child(reasoning)
     }

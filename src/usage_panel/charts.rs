@@ -435,52 +435,67 @@ impl UsagePanel {
         &self,
         agg: &AggregatedUsage,
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let cost_mode = self.metric == MetricKind::Cost;
         let time_label = if agg.range.is_hourly() { "By hour" } else { "By day" };
 
-        let toggle = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background.opacity(0.6))
-            .children(
-                [
-                    (BreakdownKind::Model, "By model"),
-                    (BreakdownKind::Time, time_label),
-                ]
-                .into_iter()
-                .map(|(kind, label)| {
+        let breakdown_items = [
+            (BreakdownKind::Model, "By model"),
+            (BreakdownKind::Time, time_label),
+        ];
+        let bd_selected = breakdown_items.iter().position(|(k, _)| *k == self.breakdown);
+        let bd_track = crate::motion::SlidingTrack::new(
+            "usage-bd-track",
+            crate::motion::SlidingAxis::Horizontal,
+            bd_selected,
+            window,
+            cx,
+        );
+        let bd_ready = bd_track.is_ready();
+
+        let toggle = bd_track.observe_container(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background.opacity(0.6))
+                .children(bd_track.pill(theme.list_active, None, px(5.)))
+                .children(breakdown_items.into_iter().enumerate().map(|(ix, (kind, label))| {
                     let active = self.breakdown == kind;
-                    div()
-                        .id(SharedString::from(format!("usage-bd-{label}")))
-                        .px(px(9.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .when(active, |el| {
-                            el.bg(theme.list_active)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                        })
-                        .when(!active, |el| {
-                            el.text_color(theme.muted_foreground)
-                                .hover(|h| h.text_color(theme.foreground))
-                        })
-                        .child(t(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.breakdown = kind;
-                            cx.notify();
-                        }))
-                }),
-            );
+                    bd_track.observe_item(
+                        ix,
+                        div()
+                            .id(SharedString::from(format!("usage-bd-{label}")))
+                            .px(px(9.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .when(active && !bd_ready, |el| el.bg(theme.list_active))
+                            .when(active, |el| {
+                                el.font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(theme.muted_foreground)
+                                    .hover(|h| h.text_color(theme.foreground))
+                            })
+                            .child(t(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.breakdown = kind;
+                                cx.notify();
+                            })),
+                    )
+                })),
+        );
 
         struct Row {
             agent: Option<String>,
@@ -581,7 +596,8 @@ impl UsagePanel {
                 .flex()
                 .flex_col()
                 .children(rows.into_iter().enumerate().map(|(i, row)| {
-                    let frac = (row.share / max_share).clamp(0.03, 1.0) as f32;
+                    let target_frac = (row.share / max_share).clamp(0.03, 1.0) as f32;
+                    let frac = crate::motion::damped_progress(("usage-share", i), target_frac, window, cx);
                     let accent = row.accent;
                     let is_last = i + 1 == total_rows;
                     let cost_el = match row.cost {

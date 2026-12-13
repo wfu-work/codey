@@ -72,7 +72,12 @@ impl Workspace {
             .app_tooltip(t("Open Editor Window (⌘E)"))
     }
 
-    pub(super) fn render_sidebar(&mut self, reserve_window_buttons: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(
+        &mut self,
+        reserve_window_buttons: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let sidebar_layout = if self.mode == Mode::Agent {
             self.agent_panel.read(cx).sidebar_layout()
@@ -141,7 +146,7 @@ impl Workspace {
         }
 
         match sidebar_layout {
-            SidebarLayout::Bottom => sidebar.child(body).child(self.render_sidebar_footer(cx)),
+            SidebarLayout::Bottom => sidebar.child(body).child(self.render_sidebar_footer(window, cx)),
             SidebarLayout::Left => sidebar.child(
                 div()
                     .flex_1()
@@ -149,7 +154,7 @@ impl Workspace {
                     .min_w_0()
                     .flex()
                     .flex_row()
-                    .child(self.render_sidebar_left_rail(cx))
+                    .child(self.render_sidebar_left_rail(window, cx))
                     .child(body),
             ),
             SidebarLayout::List => sidebar.child(body).child(self.render_sidebar_list_footer(cx)),
@@ -304,7 +309,7 @@ impl Workspace {
     }
 
     /// Vertical icon rail on the left edge of the sidebar (`SidebarLayout::Left`).
-    pub(super) fn render_sidebar_left_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar_left_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let panel = self.agent_panel.read(cx);
         let current = panel.sidebar_tab();
@@ -321,46 +326,89 @@ impl Workspace {
             .and_then(|update| update.0.clone())
             .filter(|_| self.mode == Mode::Agent);
 
-        let rail_tab = |id: &'static str, title: &'static str, icon: Icon, target: SidebarTab, (running, unread): (bool, bool)| {
-            let selected = current == target;
-            let icon_el = div()
+        let mut visible_tabs: Vec<(&'static str, &'static str, Icon, SidebarTab, (bool, bool))> = Vec::with_capacity(4);
+        if show_projects {
+            visible_tabs.push(("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge));
+        }
+        if show_chats {
+            visible_tabs.push(("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge));
+        }
+        if show_bots {
+            visible_tabs.push(("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge));
+        }
+        if show_terminal {
+            visible_tabs.push(("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge));
+        }
+        let selected_ix = visible_tabs.iter().position(|(_, _, _, target, _)| *target == current);
+        let track = crate::motion::SlidingTrack::new(
+            "sidebar-rail-track",
+            crate::motion::SlidingAxis::Vertical,
+            selected_ix,
+            window,
+            cx,
+        );
+        let pill_ready = track.is_ready();
+
+        let rail_items = track.observe_container(
+            div()
                 .relative()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .child(icon.size(ICON))
-                .when(!selected && (running || unread), |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(-3.))
-                            .right(px(-4.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if running { theme.success } else { theme.primary }),
-                    )
-                });
-            chrome_button(id)
-                .w(px(34.))
-                .h(px(34.))
-                .rounded(px(10.))
-                .child(icon_el)
-                .text_color(theme.muted_foreground)
-                .when(selected, |button| {
-                    button
-                        .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_color(theme.foreground)
-                })
-                .selected(selected)
-                .toggled(selected)
-                .accessibility_label(t(title))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_sidebar_tab(target, window, cx);
-                }))
-                .app_tooltip(t(title))
-        };
+                .gap(layout::SPACE_2)
+                .children(track.pill(theme.list_active, Some(theme.border), px(10.)))
+                .children(visible_tabs.into_iter().enumerate().map(|(ix, (id, title, icon, target, (running, unread)))| {
+                    let selected = current == target;
+                    let icon_el = div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon.size(ICON))
+                        .when(!selected && (running || unread), |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-3.))
+                                    .right(px(-4.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if running { theme.success } else { theme.primary }),
+                            )
+                        });
+                    let btn = chrome_button(id)
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(10.))
+                        .child(icon_el)
+                        .text_color(theme.muted_foreground)
+                        .when(selected && !pill_ready, |button| {
+                            button
+                                .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_color(theme.foreground)
+                        })
+                        .when(selected && pill_ready, |button| {
+                            button
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(gpui_kit::transparent_black())
+                                        .hover(gpui_kit::transparent_black())
+                                        .active(gpui_kit::transparent_black()),
+                                )
+                                .text_color(theme.foreground)
+                        })
+                        .selected(selected)
+                        .toggled(selected)
+                        .accessibility_label(t(title))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_sidebar_tab(target, window, cx);
+                        }))
+                        .app_tooltip(t(title));
+                    track.observe_item(ix, div().child(btn))
+                })),
+        );
 
         div()
             .w(LEFT_RAIL_WIDTH)
@@ -374,18 +422,7 @@ impl Workspace {
             .flex_col()
             .items_center()
             .gap(layout::SPACE_2)
-            .when(show_projects, |this| {
-                this.child(rail_tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
-            })
-            .when(show_chats, |this| {
-                this.child(rail_tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
-            })
-            .when(show_bots, |this| {
-                this.child(rail_tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
-            })
-            .when(show_terminal, |this| {
-                this.child(rail_tab("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge))
-            })
+            .child(rail_items)
             .child(div().flex_1())
             .child(div().w(px(20.)).h(px(1.)).bg(theme.sidebar_border))
             .when_some(update, |this, version| {
@@ -447,7 +484,7 @@ impl Workspace {
 
     /// Bottom pill navigation in the Agent sidebar: Projects / Chats / Bots
     /// on the left, Settings (and the optional app update) on the right.
-    pub(super) fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar_footer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let panel = self.agent_panel.read(cx);
         let current = panel.sidebar_tab();
@@ -455,10 +492,6 @@ impl Workspace {
         let show_chats = panel.is_sidebar_tab_visible(SidebarTab::Chats);
         let show_bots = panel.is_sidebar_tab_visible(SidebarTab::Bots);
         let show_terminal = panel.is_sidebar_tab_visible(SidebarTab::Terminal);
-        let visible_tab_count = usize::from(show_projects)
-            + usize::from(show_chats)
-            + usize::from(show_bots)
-            + usize::from(show_terminal);
         let projects_badge = panel.sidebar_tab_badge(SidebarTab::Projects);
         let chats_badge = panel.sidebar_tab_badge(SidebarTab::Chats);
         let bots_badge = panel.sidebar_tab_badge(SidebarTab::Bots);
@@ -467,6 +500,30 @@ impl Workspace {
             .try_global::<crate::updater::AvailableUpdate>()
             .and_then(|update| update.0.clone())
             .filter(|_| self.mode == Mode::Agent);
+
+        let mut visible_tabs: Vec<(&'static str, &'static str, Icon, SidebarTab, (bool, bool))> = Vec::with_capacity(4);
+        if show_projects {
+            visible_tabs.push(("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge));
+        }
+        if show_chats {
+            visible_tabs.push(("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge));
+        }
+        if show_bots {
+            visible_tabs.push(("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge));
+        }
+        if show_terminal {
+            visible_tabs.push(("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge));
+        }
+        let visible_tab_count = visible_tabs.len();
+        let selected_ix = visible_tabs.iter().position(|(_, _, _, target, _)| *target == current);
+        let track = crate::motion::SlidingTrack::new(
+            "sidebar-dock-track",
+            crate::motion::SlidingAxis::Horizontal,
+            selected_ix,
+            window,
+            cx,
+        );
+        let pill_ready = track.is_ready();
 
         let pill = || {
             div()
@@ -480,47 +537,67 @@ impl Workspace {
                 .bg(theme.foreground.opacity(0.035))
         };
 
-        let tab = |id: &'static str, title: &'static str, icon: Icon, target: SidebarTab, (running, unread): (bool, bool)| {
-            let selected = current == target;
-            let icon_el = div()
+        let dock_pill = track.observe_container(
+            pill()
                 .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon.size(ICON))
-                .when(!selected && (running || unread), |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(-2.))
-                            .right(px(-4.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if running { theme.success } else { theme.primary }),
+                .flex_1()
+                .min_w_0()
+                .children(track.pill(theme.list_active, Some(theme.border), layout::CONTROL))
+                .children(visible_tabs.into_iter().enumerate().map(|(ix, (id, title, icon, target, (running, unread)))| {
+                    let selected = current == target;
+                    let icon_el = div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon.size(ICON))
+                        .when(!selected && (running || unread), |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-2.))
+                                    .right(px(-4.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if running { theme.success } else { theme.primary }),
+                            )
+                        });
+                    track.observe_item(
+                        ix,
+                        div().flex_1().min_w_0().child(
+                            chrome_button(id)
+                                .w_full()
+                                .rounded(layout::CONTROL)
+                                .child(icon_el)
+                                .text_color(theme.muted_foreground)
+                                .when(selected && !pill_ready, |button| {
+                                    button
+                                        .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_color(theme.foreground)
+                                })
+                                .when(selected && pill_ready, |button| {
+                                    button
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(gpui_kit::transparent_black())
+                                                .hover(gpui_kit::transparent_black())
+                                                .active(gpui_kit::transparent_black()),
+                                        )
+                                        .text_color(theme.foreground)
+                                })
+                                .selected(selected)
+                                .toggled(selected)
+                                .accessibility_label(t(title))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_sidebar_tab(target, window, cx);
+                                }))
+                                .app_tooltip(t(title)),
+                        ),
                     )
-                });
-            div().flex_1().min_w_0().child(
-                chrome_button(id)
-                    .w_full()
-                    .rounded(layout::CONTROL)
-                    .child(icon_el)
-                    .text_color(theme.muted_foreground)
-                    .when(selected, |button| {
-                        button
-                            .custom(ButtonCustomVariant::new(cx).active(theme.list_active))
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_color(theme.foreground)
-                    })
-                    .selected(selected)
-                    .toggled(selected)
-                    .accessibility_label(t(title))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_sidebar_tab(target, window, cx);
-                    }))
-                    .app_tooltip(t(title)),
-            )
-        };
+                })),
+        );
 
         div()
             .h(px(60.))
@@ -529,25 +606,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(layout::SPACE_2)
-            .when(visible_tab_count >= 2, |this| {
-                this.child(
-                    pill()
-                        .flex_1()
-                        .min_w_0()
-                        .when(show_projects, |this| {
-                            this.child(tab("sidebar-projects", "Projects", Icon::new(IconName::FolderCode), SidebarTab::Projects, projects_badge))
-                        })
-                        .when(show_chats, |this| {
-                            this.child(tab("sidebar-chats", "Chats", crate::icons::chat(), SidebarTab::Chats, chats_badge))
-                        })
-                        .when(show_bots, |this| {
-                            this.child(tab("sidebar-bots", "Bots", crate::icons::bot(), SidebarTab::Bots, bots_badge))
-                        })
-                        .when(show_terminal, |this| {
-                            this.child(tab("sidebar-terminal", "Terminal", crate::icons::terminal(), SidebarTab::Terminal, terminal_badge))
-                        }),
-                )
-            })
+            .when(visible_tab_count >= 2, |this| this.child(dock_pill))
             .when(visible_tab_count < 2, |this| this.child(div().flex_1()))
             .child(
                 pill()

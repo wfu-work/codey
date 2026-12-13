@@ -323,6 +323,8 @@ pub struct AgentPanel {
     groups: HashMap<(u64, usize), bool>,
     /// "Worked for …" folds the user opened, by the turn's first work item.
     worked: HashSet<(u64, usize)>,
+    /// "Worked for …" folds toggled at least once, so initial mount stays static.
+    worked_toggled: HashSet<(u64, usize)>,
     /// The answer last copied, to show a check.
     copied: Option<(u64, usize)>,
     composer: Entity<TextareaState>,
@@ -679,6 +681,7 @@ impl AgentPanel {
             expanded: HashSet::new(),
             groups: HashMap::new(),
             worked: HashSet::new(),
+            worked_toggled: HashSet::new(),
             copied: None,
             composer,
             composer_view,

@@ -138,6 +138,21 @@ impl SurfaceHost {
         self.visible && self.expanded
     }
 
+    /// Whether the active surface hosts a native OS WebView that must not be
+    /// animated through clipped width or opacity transitions.
+    pub fn has_native_webview(&self) -> bool {
+        !self.showing_launcher()
+            && self
+                .active
+                .and_then(|ix| self.open.get(ix))
+                .is_some_and(|o| {
+                    matches!(
+                        o.extension.manifest().id,
+                        "browser" | "generative_ui" | "preview"
+                    )
+                })
+    }
+
     fn extension_allowed(&self, id: &str) -> bool {
         if self.ctx.bot_chat {
             return matches!(id, "terminal" | "files" | "preview" | "browser" | "generative_ui");

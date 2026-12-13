@@ -33,6 +33,7 @@ pub(super) struct AutomationState {
     pub(super) browser_status: Option<Value>,
     pub(super) computer_perms: Option<Value>,
     pub(super) loaded: bool,
+    pub(super) refresh_epoch: u64,
     pub(super) loading: bool,
     pub(super) busy: bool,
     pub(super) note: Option<String>,
@@ -249,45 +250,61 @@ impl Settings {
         cx.notify();
     }
 
-    fn render_automation_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_automation_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
-            .flex()
-            .items_end()
-            .gap_5()
-            .border_b_1()
-            .border_color(theme.border)
-            .children(AutomationTab::ALL.into_iter().map(|tab| {
-                let selected = self.automation.tab == tab;
-                div()
-                    .id(tab.label())
-                    .pb_2()
-                    .mb(px(-1.))
-                    .border_b_2()
-                    .border_color(if selected {
-                        theme.primary
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .text_size(TEXT)
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .cursor_pointer()
-                    .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
-                    .child(t(tab.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.automation.tab = tab;
-                        cx.notify();
-                    }))
-            }))
+        let selected_ix = AutomationTab::ALL.iter().position(|&t| t == self.automation.tab);
+        let track = crate::motion::SlidingTrack::new(
+            "settings-automation-tabs",
+            crate::motion::SlidingAxis::Horizontal,
+            selected_ix,
+            window,
+            cx,
+        );
+        let ready = track.is_ready();
+        track.observe_container(
+            div()
+                .relative()
+                .flex()
+                .items_end()
+                .gap_5()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(track.underline(theme.primary, px(2.), px(-1.)))
+                .children(AutomationTab::ALL.into_iter().enumerate().map(|(ix, tab)| {
+                    let selected = self.automation.tab == tab;
+                    track.observe_item(
+                        ix,
+                        div()
+                            .id(tab.label())
+                            .pb_2()
+                            .mb(px(-1.))
+                            .border_b_2()
+                            .border_color(if selected && !ready {
+                                theme.primary
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .text_size(TEXT)
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .cursor_pointer()
+                            .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
+                            .child(t(tab.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.automation.tab = tab;
+                                cx.notify();
+                            })),
+                    )
+                })),
+        )
     }
 
     fn automation_toolbar(desc: String, refresh_btn: impl IntoElement, cx: &App) -> Div {
@@ -308,7 +325,7 @@ impl Settings {
             .child(refresh_btn)
     }
 
-    pub(super) fn render_automation(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let is_remote = self.automation_device.is_some();
         let policy = self.automation.policy.clone();
@@ -317,19 +334,30 @@ impl Settings {
         let busy = self.automation.busy;
         let active_tab = self.automation.tab;
 
-        let refresh_btn = Button::new("refresh-automation")
-            .outline()
-            .small()
-            .disabled(self.automation.loading || busy)
-            .app_label(t("Refresh"))
-            .on_click(cx.listener(|this, _, _, cx| this.load_automation(cx)));
+        let refresh_btn = {
+            use crate::motion::MotionIconExt as _;
+            Button::new("refresh-automation")
+                .outline()
+                .small()
+                .disabled(self.automation.loading || busy)
+                .child(
+                    Icon::new(IconName::RefreshCw)
+                        .size(ICON)
+                        .bounded_spin("automation-refresh-spin", self.automation.refresh_epoch),
+                )
+                .app_label(t("Refresh"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.automation.refresh_epoch = this.automation.refresh_epoch.wrapping_add(1);
+                    this.load_automation(cx);
+                }))
+        };
 
         if self.automation.loading && !self.automation.loaded {
             return div()
                 .flex()
                 .flex_col()
                 .child(self.device_heading("Automation", DeviceFilter::Automation, cx))
-                .child(self.render_automation_tabs(cx))
+                .child(self.render_automation_tabs(window, cx))
                 .child(Self::automation_toolbar(t("Loading…").into(), refresh_btn, cx))
                 .into_any_element();
         }
@@ -781,7 +809,7 @@ impl Settings {
             .flex()
             .flex_col()
             .child(self.device_heading("Automation", DeviceFilter::Automation, cx))
-            .child(self.render_automation_tabs(cx))
+            .child(self.render_automation_tabs(window, cx))
             .child(toolbar)
             .when_some(self.automation.note.clone(), |d, note| {
                 d.child(
@@ -809,7 +837,12 @@ impl Settings {
                         .child(err),
                 )
             })
-            .child(tab_body)
+            .child({
+                use crate::motion::MotionExt as _;
+                div()
+                    .child(tab_body)
+                    .enter_fade(("settings-automation-tab", active_tab as usize))
+            })
             .into_any_element()
     }
 }

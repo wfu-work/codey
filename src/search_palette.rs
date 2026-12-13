@@ -420,7 +420,9 @@ impl Render for SearchPalette {
                     })
                     .child(Input::new(&self.input).text_size(TEXT).appearance(false)),
             )
-            .child(
+            .child({
+                use crate::motion::MotionExt as _;
+                let level_key = if self.previous.is_some() { 1usize } else { 0usize };
                 div()
                     .id("search-results")
                     .track_scroll(&self.scroll)
@@ -440,8 +442,9 @@ impl Render for SearchPalette {
                                 )),
                         )
                     })
-                    .children(rows),
-            )
+                    .children(rows)
+                    .enter_slide_x(("search-level", level_key), crate::motion::tokens::SLIDE_CONTENT_X)
+            })
     }
 }
 

@@ -268,6 +268,7 @@ impl EventEmitter<SettingsEvent> for Settings {}
 
 pub struct Settings {
     section: Section,
+    section_epoch: u64,
     agent_panel: WeakEntity<AgentPanel>,
     port_input: Option<Entity<InputState>>,
     port_saved: bool,
@@ -336,6 +337,8 @@ pub struct Settings {
     workspace_error: Option<String>,
     /// Newer versions found for this machine's agents.
     agent_updates: AgentUpdates,
+    /// Incremented on manual "Detect again" to trigger a bounded 360° icon spin.
+    agent_detect_epoch: u64,
     /// The agent whose uninstall waits for a second click.
     agent_uninstall: Option<String>,
     /// The scheduled task being made or changed, with its inputs.
@@ -395,6 +398,7 @@ impl Settings {
         cx.observe(agent_panel, |_, _, cx| cx.notify()).detach();
         Self {
             section: Section::Appearance,
+            section_epoch: 0,
             agent_panel: agent_panel.downgrade(),
             port_input: None,
             port_saved: false,
@@ -433,6 +437,7 @@ impl Settings {
             workspace_delete: None,
             workspace_error: None,
             agent_updates: AgentUpdates::Unchecked,
+            agent_detect_epoch: 0,
             agent_uninstall: None,
             task_editor: None,
             task_delete: None,
@@ -453,7 +458,10 @@ impl Settings {
     }
 
     pub(crate) fn show_appearance(&mut self, cx: &mut Context<Self>) {
-        self.section = Section::Appearance;
+        if self.section != Section::Appearance {
+            self.section = Section::Appearance;
+            self.section_epoch = self.section_epoch.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -484,9 +492,70 @@ impl Settings {
             })
     }
 
-    fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
+        let back_hover = window.use_keyed_state("settings-back-hover", cx, |_, _| false);
+        let back_hovered = *back_hover.read(cx);
+        let back_nudge = gpui_kit::base::transition(
+            "settings-back-arrow-nudge",
+            if back_hovered { px(-2.5) } else { px(0.) },
+            crate::motion::tokens::tactile(),
+            window,
+            cx,
+        );
+        let back_hover_cb = back_hover.clone();
+
+        let flat_sections: Vec<Section> = Section::GROUPS
+            .iter()
+            .flat_map(|(_, sections)| sections.iter().copied())
+            .collect();
+        let selected_ix = flat_sections.iter().position(|&s| s == self.section);
+        let nav_track = crate::motion::SlidingTrack::new(
+            "settings-nav-track",
+            crate::motion::SlidingAxis::Vertical,
+            selected_ix,
+            window,
+            cx,
+        );
+        let nav_ready = nav_track.is_ready();
+
+        let mut item_ix = 0usize;
+        let mut group_children: Vec<AnyElement> = Vec::new();
+        for (ix, (title, sections)) in Section::GROUPS.into_iter().enumerate() {
+            if let Some(title) = title {
+                group_children.push(
+                    div()
+                        .px_2()
+                        .when(ix > 0, |this| this.pt_5())
+                        .pb_2()
+                        .text_size(TEXT)
+                        .text_color(theme.muted_foreground)
+                        .child(t(title))
+                        .into_any_element(),
+                );
+            }
+            for &section in sections {
+                let current_ix = item_ix;
+                item_ix += 1;
+                group_children.push(
+                    nav_track
+                        .observe_item(current_ix, self.render_nav_item(section, nav_ready, cx))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let nav_items = nav_track.observe_container(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(nav_track.pill(theme.list_active, None, px(8.)))
+                .children(group_children),
+        );
+
         div()
             .w(px(NAV_WIDTH))
             .flex_none()
@@ -522,10 +591,29 @@ impl Settings {
                             .text_color(theme.foreground)
                             .cursor_pointer()
                             .hover(|this| this.bg(theme.list_hover))
+                            .on_hover(move |hovered, _, cx| {
+                                back_hover_cb.update(cx, |v, cx| {
+                                    if *v != *hovered {
+                                        *v = *hovered;
+                                        cx.notify();
+                                    }
+                                });
+                            })
                             .child(
-                                Icon::new(IconName::ArrowLeft)
-                                    .size(ICON)
-                                    .text_color(theme.muted_foreground),
+                                div()
+                                    .relative()
+                                    .left(back_nudge)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::ArrowLeft)
+                                            .size(ICON)
+                                            .text_color(if back_hovered {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            }),
+                                    ),
                             )
                             .child(t("Back to app"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -553,27 +641,11 @@ impl Settings {
                             .text_color(theme.muted_foreground)
                             .child(t("Settings")),
                     )
-                    .children(Section::GROUPS.into_iter().enumerate().flat_map(|(ix, (title, sections))| {
-                        let heading = title.map(|title| {
-                            div()
-                                .px_2()
-                                .when(ix > 0, |this| this.pt_5())
-                                .pb_2()
-                                .text_size(TEXT)
-                                .text_color(theme.muted_foreground)
-                                .child(t(title))
-                                .into_any_element()
-                        });
-                        let items = sections
-                            .iter()
-                            .map(|&section| self.render_nav_item(section, cx).into_any_element())
-                            .collect::<Vec<_>>();
-                        heading.into_iter().chain(items)
-                    })),
+                    .child(nav_items),
             )
     }
 
-    fn render_nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_item(&self, section: Section, pill_ready: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let selected = self.section == section;
         div()
@@ -586,7 +658,7 @@ impl Settings {
             .rounded_lg()
             .text_size(TEXT)
             .cursor_pointer()
-            .when(selected, |this| this.bg(theme.list_active))
+            .when(selected && !pill_ready, |this| this.bg(theme.list_active))
             .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
             .child(
                 Icon::new(section.icon())
@@ -628,7 +700,10 @@ impl Settings {
     }
 
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        self.section = section;
+        if self.section != section {
+            self.section = section;
+            self.section_epoch = self.section_epoch.wrapping_add(1);
+        }
         self.stop_recording(cx);
         if matches!(section, Section::Devices | Section::General | Section::Automation | Section::ImChannels) {
             self.watch_devices(cx);
@@ -911,7 +986,18 @@ impl Render for Settings {
                             .px(CONTENT_PADDING)
                             .pt_2()
                             .pb_8()
-                            .child(div().w_full().max_w(CONTENT_MAX_WIDTH).mx_auto().child(content)),
+                            .child({
+                                use crate::motion::MotionExt as _;
+                                div()
+                                    .w_full()
+                                    .max_w(CONTENT_MAX_WIDTH)
+                                    .mx_auto()
+                                    .child(content)
+                                    .enter_slide_x(
+                                        ("settings-section", self.section_epoch),
+                                        crate::motion::tokens::SLIDE_CONTENT_X,
+                                    )
+                            }),
                     ),
             )
     }

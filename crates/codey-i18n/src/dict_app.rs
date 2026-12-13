@@ -274,6 +274,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("Typography", "字体排版"),
     ("Font", "字体"),
     ("Text size", "字号"),
+    ("Motion", "动态效果"),
+    ("Control interface transitions and spring animations.", "控制界面过渡与弹性动画。"),
+    ("On", "开启"),
+    ("Reduced", "减弱"),
     // Agents
     ("Detecting agents…", "正在检测智能体…"),
     ("Not installed", "未安装"),
@@ -980,6 +984,10 @@ pub const ZH_TW: &[(&str, &str)] = &[
     ("Typography", "字體排版"),
     ("Font", "字體"),
     ("Text size", "文字大小"),
+    ("Motion", "動態效果"),
+    ("Control interface transitions and spring animations.", "控制介面過渡與彈性動畫。"),
+    ("On", "開啟"),
+    ("Reduced", "減弱"),
     // Agents
     ("Detecting agents…", "正在偵測代理…"),
     ("Not installed", "未安裝"),
@@ -1687,6 +1695,10 @@ pub const JA: &[(&str, &str)] = &[
     ("Typography", "タイポグラフィ"),
     ("Font", "フォント"),
     ("Text size", "文字サイズ"),
+    ("Motion", "モーション"),
+    ("Control interface transitions and spring animations.", "画面遷移やスプリングアニメーションを制御します。"),
+    ("On", "オン"),
+    ("Reduced", "抑える"),
     // Agents
     ("Detecting agents…", "エージェントを検出中…"),
     ("Not installed", "未インストール"),
@@ -2393,6 +2405,10 @@ pub const KO: &[(&str, &str)] = &[
     ("Typography", "타이포그래피"),
     ("Font", "서체"),
     ("Text size", "텍스트 크기"),
+    ("Motion", "모션"),
+    ("Control interface transitions and spring animations.", "화면 전환 및 스프링 애니메이션을 제어합니다."),
+    ("On", "켜기"),
+    ("Reduced", "줄이기"),
     // Agents
     ("Detecting agents…", "에이전트 감지 중…"),
     ("Not installed", "설치되지 않음"),

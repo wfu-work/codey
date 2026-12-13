@@ -365,7 +365,7 @@ impl Render for UsagePanel {
             .border_color(theme.border)
             .overflow_hidden()
             .bg(theme.background)
-            .child(self.render_nav(&enabled, &all_agg, cx))
+            .child(self.render_nav(&enabled, &all_agg, window, cx))
             .child(
                 div()
                     .relative()
@@ -379,15 +379,24 @@ impl Render for UsagePanel {
                             .overflow_y_scroll()
                             .px(CONTENT_PADDING)
                             .py_6()
-                            .child(self.render_content(&enabled, &scoped_agg, cx)),
+                            .child({
+                                use crate::motion::MotionExt as _;
+                                let section_key: SharedString = match &self.selected_agent {
+                                    None => "usage-section-overview".into(),
+                                    Some(agent) => format!("usage-section-{agent}").into(),
+                                };
+                                div()
+                                    .w_full()
+                                    .child(self.render_content(&enabled, &scoped_agg, window, cx))
+                                    .enter_slide_x(section_key, crate::motion::tokens::SLIDE_CONTENT_X)
+                            }),
                     )
                     .child(
-                        // Matches Settings' floating top-right close button exactly
+                        // Matches Settings' floating top-right close button with 90° hover rotation
                         div().absolute().top(px(14.)).right(px(14.)).child(
-                            Button::new("close-usage")
-                                .ghost()
-                                .small()
-                                .app_icon(IconName::X)
+                            crate::motion::AnimatedCloseButton::new("close-usage")
+                                .size(px(28.))
+                                .icon_size(ICON)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
                     ),

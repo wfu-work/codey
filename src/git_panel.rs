@@ -25,6 +25,7 @@ pub struct GitPanel {
     error: Option<SharedString>,
     diff: Entity<DiffState>,
     mode: DiffMode,
+    refresh_epoch: u64,
     _refresh_task: Option<Task<()>>,
 }
 
@@ -38,6 +39,7 @@ impl GitPanel {
             error: None,
             diff: cx.new(|cx| DiffState::new(Vec::new(), cx)),
             mode: DiffMode::Unified,
+            refresh_epoch: 0,
             _refresh_task: None,
         }
     }
@@ -207,14 +209,22 @@ impl Render for GitPanel {
                                 _ => "Unified",
                             })),
                     )
-                    .child(
+                    .child({
+                        use crate::motion::MotionIconExt as _;
                         Button::new("diff-refresh")
                             .ghost()
                             .xsmall()
-                            .app_icon(IconName::RefreshCw)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                            .app_tooltip(t("Refresh")),
-                    ),
+                            .child(
+                                gpui_kit::component::Icon::new(IconName::RefreshCw)
+                                    .size(crate::style::size::ICON)
+                                    .bounded_spin("git-diff-refresh-spin", self.refresh_epoch),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_epoch = this.refresh_epoch.wrapping_add(1);
+                                this.refresh(cx);
+                            }))
+                            .app_tooltip(t("Refresh"))
+                    }),
             );
 
         let body = if self.root.is_none() {

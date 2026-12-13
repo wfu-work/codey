@@ -48,6 +48,8 @@ mod macos_install;
 #[cfg(feature = "app")]
 mod model_picker;
 #[cfg(feature = "app")]
+mod motion;
+#[cfg(feature = "app")]
 mod settings;
 #[cfg(feature = "app")]
 mod panel_views;
@@ -402,6 +404,7 @@ fn run_app() {
         .with_assets(style::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            motion::init(cx);
             style::init_window_themes(cx);
             hub_view::init(initial, cx);
 

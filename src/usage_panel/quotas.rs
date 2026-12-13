@@ -10,6 +10,7 @@ impl UsagePanel {
         limits: &[(String, Option<String>, ProviderLimits)],
         now: i64,
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -33,6 +34,7 @@ impl UsagePanel {
                             now,
                             dark,
                             !single_agent,
+                            window,
                             cx,
                         )
                         .into_any_element(),
@@ -173,6 +175,7 @@ impl UsagePanel {
         now: i64,
         dark: bool,
         clickable: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -207,6 +210,12 @@ impl UsagePanel {
 
         let agent_id = agent.to_string();
         let tile_id = SharedString::from(format!("usage-dial-{agent}-{}", w.label));
+        let damped_remaining = crate::motion::damped_progress(
+            SharedString::from(format!("usage-dial-prog-{tile_id}")),
+            (remaining / 100.0) as f32,
+            window,
+            cx,
+        );
 
         div()
             .id(tile_id)
@@ -239,7 +248,7 @@ impl UsagePanel {
                             move |bounds, (), window, _| {
                                 paint_radial_gauge(
                                     bounds,
-                                    (remaining / 100.0) as f32,
+                                    damped_remaining,
                                     expected.map(|e| (e / 100.0) as f32),
                                     arc_color,
                                     track_color,

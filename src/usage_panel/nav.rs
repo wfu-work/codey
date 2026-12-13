@@ -9,6 +9,7 @@ impl UsagePanel {
         &self,
         enabled: &[String],
         all_agg: &AggregatedUsage,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -99,8 +100,21 @@ impl UsagePanel {
                 cx.notify();
             }));
 
+        let selected_agent_ix = self
+            .selected_agent
+            .as_deref()
+            .and_then(|sel| enabled.iter().position(|a| a == sel));
+        let nav_track = crate::motion::SlidingTrack::new(
+            "usage-nav-agents-track",
+            crate::motion::SlidingAxis::Vertical,
+            selected_agent_ix,
+            window,
+            cx,
+        );
+        let nav_ready = nav_track.is_ready();
+
         let mut agent_items = Vec::with_capacity(enabled.len());
-        for agent in enabled {
+        for (ix, agent) in enabled.iter().enumerate() {
             let selected = self.selected_agent.as_deref() == Some(agent.as_str());
             let name = self.display_name(agent, cx);
             let min_rem = self.min_remaining_pct(agent);
@@ -126,46 +140,49 @@ impl UsagePanel {
 
             let agent_id = agent.clone();
             agent_items.push(
-                div()
-                    .id(SharedString::from(format!("usage-nav-{agent}")))
-                    .px_2()
-                    .py(px(7.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .when(selected, |el| el.bg(theme.list_active))
-                    .when(!selected, |el| el.hover(|h| h.bg(theme.list_hover)))
-                    .child(agent_icon(agent, px(18.), cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
-                                    .text_color(theme.foreground)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(spend_or_tokens),
-                            ),
-                    )
-                    .children(quota_badge)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_agent = Some(agent_id.clone());
-                        cx.notify();
-                    })),
+                nav_track.observe_item(
+                    ix,
+                    div()
+                        .id(SharedString::from(format!("usage-nav-{agent}")))
+                        .px_2()
+                        .py(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .when(selected && !nav_ready, |el| el.bg(theme.list_active))
+                        .when(!selected, |el| el.hover(|h| h.bg(theme.list_hover)))
+                        .child(agent_icon(agent, px(18.), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                                        .text_color(theme.foreground)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(spend_or_tokens),
+                                ),
+                        )
+                        .children(quota_badge)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_agent = Some(agent_id.clone());
+                            cx.notify();
+                        })),
+                ),
             );
         }
 
@@ -213,10 +230,17 @@ impl UsagePanel {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(agent_items),
+                    .child(
+                        nav_track.observe_container(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(nav_track.pill(theme.list_active, None, px(8.)))
+                                .children(agent_items),
+                        ),
+                    ),
             )
             .child(
                 // Compact telemetry footer pinned at bottom of rail
@@ -266,6 +290,7 @@ impl UsagePanel {
         &self,
         enabled: &[String],
         agg: &AggregatedUsage,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -283,39 +308,56 @@ impl UsagePanel {
             None => t("Overview").into(),
         };
 
-        let range_bar = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.4))
-            .children(UsageRange::ALL.into_iter().map(|range| {
-                let active = self.range == range;
-                div()
-                    .id(SharedString::from(format!("usage-r-{}", range.label())))
-                    .px(px(9.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .when(active, |el| {
-                        el.bg(theme.background)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                    })
-                    .when(!active, |el| {
-                        el.text_color(theme.muted_foreground)
-                            .hover(|h| h.text_color(theme.foreground))
-                    })
-                    .child(t(range.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.range = range;
-                        cx.notify();
-                    }))
-            }));
+        let range_selected_ix = UsageRange::ALL.iter().position(|&r| r == self.range);
+        let range_track = crate::motion::SlidingTrack::new(
+            "usage-range-track",
+            crate::motion::SlidingAxis::Horizontal,
+            range_selected_ix,
+            window,
+            cx,
+        );
+        let range_ready = range_track.is_ready();
+
+        let range_bar = range_track.observe_container(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.4))
+                .children(range_track.pill(theme.background, None, px(6.)))
+                .children(UsageRange::ALL.into_iter().enumerate().map(|(ix, range)| {
+                    let active = self.range == range;
+                    range_track.observe_item(
+                        ix,
+                        div()
+                            .id(SharedString::from(format!("usage-r-{}", range.label())))
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .when(active && !range_ready, |el| el.bg(theme.background))
+                            .when(active, |el| {
+                                el.font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(theme.muted_foreground)
+                                    .hover(|h| h.text_color(theme.foreground))
+                            })
+                            .child(t(range.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.range = range;
+                                cx.notify();
+                            })),
+                    )
+                })),
+        );
 
         let top_header = div()
             .mb_5()
@@ -349,7 +391,15 @@ impl UsagePanel {
                     .gap(px(8.))
                     .flex_none()
                     .child(range_bar)
-                    .child(
+                    .child({
+                        use crate::motion::MotionIconExt as _;
+                        let icon_el: AnyElement = if self.loading {
+                            gpui_kit::component::spinner::Spinner::new().xsmall().into_any_element()
+                        } else {
+                            Icon::new(IconName::RefreshCw)
+                                .size(ICON)
+                                .bounded_spin("usage-refresh-spin", self.generation)
+                        };
                         Button::new("usage-refresh")
                             .ghost()
                             .small()
@@ -358,14 +408,10 @@ impl UsagePanel {
                             } else {
                                 theme.muted_foreground
                             })
-                            .app_icon(if self.loading {
-                                IconName::Loader
-                            } else {
-                                IconName::RefreshCw
-                            })
+                            .child(icon_el)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)))
-                            .app_tooltip(t("Refresh")),
-                    ),
+                            .app_tooltip(t("Refresh"))
+                    }),
             );
 
         div()
@@ -373,9 +419,9 @@ impl UsagePanel {
             .flex_col()
             .gap(px(18.))
             .child(top_header)
-            .child(self.render_quota_deck(&limits, now, dark, cx))
+            .child(self.render_quota_deck(&limits, now, dark, window, cx))
             .child(self.render_activity_card(agg, dark, cx))
-            .child(self.render_breakdown_card(agg, dark, cx))
+            .child(self.render_breakdown_card(agg, dark, window, cx))
     }
 
 }

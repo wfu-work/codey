@@ -53,7 +53,15 @@ impl AgentPanel {
         .size_full();
 
         let composer = self.composer_view.clone();
+        let latest_presence = gpui_kit::base::Presence::new("jump-to-latest-presence", !self.follow)
+            .transition(if !self.follow {
+                crate::motion::tokens::popup_enter()
+            } else {
+                crate::motion::tokens::popup_exit()
+            })
+            .sample(window, cx);
 
+        use crate::motion::MotionExt as _;
         div()
             .size_full()
             .min_w_0()
@@ -68,17 +76,23 @@ impl AgentPanel {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(rows)
+                    .child(
+                        div()
+                            .size_full()
+                            .child(rows)
+                            .enter_slide_y(("thread-enter", id), crate::motion::tokens::SLIDE_CONTENT_Y),
+                    )
                     .child(self.measure_rail_room(cx))
                     .children(self.render_question_rail(cx)),
             )
-            .when(!self.follow, |this| {
+            .when(latest_presence.should_render(), |this| {
+                let p = latest_presence.progress;
                 // Back to the newest message, and following it again.
                 this.child(
                     div().w_full().flex_none().flex().justify_center().h(px(0.)).child(
                         div()
                             .id("jump-to-latest")
-                            .mt(px(-44.))
+                            .mt(px(-44. + 10. * (1.0 - p)))
                             .h(px(30.))
                             .px_3()
                             .flex()
@@ -89,6 +103,7 @@ impl AgentPanel {
                             .border_color(theme.border)
                             .bg(theme.popover)
                             .shadow_sm()
+                            .opacity(p)
                             .text_size(TEXT)
                             .text_color(theme.muted_foreground)
                             .cursor_pointer()
@@ -501,6 +516,25 @@ impl AgentPanel {
             // Done: the work folds under "Worked for …"; the answer stays.
             let key = (thread.id, turn.work[0]);
             let open = self.worked.contains(&key);
+            let toggled = self.worked_toggled.contains(&key);
+            let chevron: AnyElement = if toggled {
+                Icon::new(IconName::ChevronRight)
+                    .size(ICON)
+                    .with_animation(
+                        ("worked-chevron", turn.work[0] * 2 + usize::from(open)),
+                        Animation::new(crate::motion::tokens::TACTILE)
+                            .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                        move |icon, delta| {
+                            let turns = if open { 0.25 * delta } else { 0.25 * (1.0 - delta) };
+                            icon.transform(Transformation::rotate(percentage(turns)))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .size(ICON)
+                    .into_any_element()
+            };
             row = row.child(
                 div()
                     .id(("worked", turn.work[0]))
@@ -516,8 +550,9 @@ impl AgentPanel {
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme.foreground))
                     .child(worked_for(turn.ms))
-                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON))
+                    .child(chevron)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.worked_toggled.insert(key);
                         if !this.worked.remove(&key) {
                             this.worked.insert(key);
                         }
@@ -525,7 +560,14 @@ impl AgentPanel {
                     })),
             );
             if open {
-                row = row.children(self.render_blocks(thread.id, &thread.items, &turn.work, false, false, cx));
+                use crate::motion::MotionExt as _;
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(self.render_blocks(thread.id, &thread.items, &turn.work, false, false, cx))
+                        .enter_panel(("worked-body", turn.work[0])),
+                );
             }
             row = row.children(self.render_blocks(thread.id, &thread.items, &visible_without_ui, false, false, cx));
         }
@@ -1349,6 +1391,7 @@ impl AgentPanel {
             return notice;
         }
         let theme = cx.theme().clone();
+        use crate::motion::MotionExt as _;
         div()
             .size_full()
             .flex()
@@ -1360,18 +1403,26 @@ impl AgentPanel {
             .bg(theme.background)
             .child(
                 div()
-                    .text_size(rems(2.25))
-                    .line_height(rems(2.75))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_center()
-                    .child(t("What should we work on?")),
-            )
-            .child(
-                div()
-                    .mt(px(28.))
                     .w_full()
-                    .max_w(layout::NEW_CHAT_COMPOSER_MAX)
-                    .child(self.composer_view.clone()),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(rems(2.25))
+                            .line_height(rems(2.75))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_center()
+                            .child(t("What should we work on?")),
+                    )
+                    .child(
+                        div()
+                            .mt(px(28.))
+                            .w_full()
+                            .max_w(layout::NEW_CHAT_COMPOSER_MAX)
+                            .child(self.composer_view.clone()),
+                    )
+                    .enter_slide_y("empty-chat-enter", crate::motion::tokens::SLIDE_CONTENT_Y),
             )
             .into_any_element()
     }
@@ -1630,6 +1681,7 @@ impl AgentPanel {
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(key, cx))),
                     )
                     .when(expanded, |this| {
+                        use crate::motion::MotionExt as _;
                         this.child(
                             div()
                                 .ml(px(7.))
@@ -1640,7 +1692,8 @@ impl AgentPanel {
                                 .text_size(TEXT)
                                 .line_height(relative(1.55))
                                 .text_color(theme.muted_foreground)
-                                .child(text.clone()),
+                                .child(text.clone())
+                                .enter_panel(("thinking-body", ix)),
                         )
                     })
                     .into_any_element()
@@ -1760,6 +1813,7 @@ impl AgentPanel {
                             }),
                     )
                     .when(expanded && has_output, |this| {
+                        use crate::motion::MotionExt as _;
                         this.child(
                             div()
                                 .id(("tool-output", ix))
@@ -1784,7 +1838,8 @@ impl AgentPanel {
                                         })
                                 })
                                 // Output ends with a newline; drawn as is, it leaves a blank line.
-                                .child(output.as_deref().unwrap_or_default().trim_end().to_string()),
+                                .child(output.as_deref().unwrap_or_default().trim_end().to_string())
+                                .enter_panel(("tool-output-enter", ix)),
                         )
                     })
                     .when((expanded || generated) && !images.is_empty(), |this| {

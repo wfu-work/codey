@@ -637,13 +637,19 @@ impl Settings {
             .items_center()
             .gap_2()
             .child(div().flex_1().min_w_0().text_size(TEXT).text_color(status_color).child(status))
-            .child(
+            .child({
+                use crate::motion::MotionIconExt as _;
                 Button::new("agents-retry")
                     .outline()
-                    .app_icon(IconName::RefreshCw)
+                    .child(
+                        Icon::new(IconName::RefreshCw)
+                            .size(ICON)
+                            .bounded_spin("agents-detect-spin", self.agent_detect_epoch),
+                    )
                     .app_label(t("Detect again"))
                     .disabled(result.is_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_detect_epoch = this.agent_detect_epoch.wrapping_add(1);
                         let target = retry_device.clone();
                         this.agent_panel
                             .update(cx, |panel, cx| match target {
@@ -653,8 +659,8 @@ impl Settings {
                             .ok();
                         this.check_agent_updates(cx);
                         cx.notify();
-                    })),
-            )
+                    }))
+            })
             .child(
                 Button::new("agent-add")
                     .outline()
@@ -669,7 +675,12 @@ impl Settings {
             );
         let draft = self.agent_editor.as_ref()
             .filter(|editor| editor.is_draft())
-            .map(|editor| self.render_agent_editor(&editor.id, cx));
+            .map(|editor| {
+                use crate::motion::MotionExt as _;
+                div()
+                    .child(self.render_agent_editor(&editor.id, cx))
+                    .enter_panel(SharedString::from(format!("agent-draft-editor-{}", editor.id)))
+            });
         let section = div()
             .child(self.device_heading("Agents", DeviceFilter::Agents, cx))
             .child(self.agents_description(cx))
@@ -829,7 +840,12 @@ impl Settings {
                         ),
                 );
             if editing {
-                row = row.child(self.render_agent_editor(&id, cx));
+                use crate::motion::MotionExt as _;
+                row = row.child(
+                    div()
+                        .child(self.render_agent_editor(&id, cx))
+                        .enter_panel(SharedString::from(format!("agent-inline-editor-{id}"))),
+                );
             }
             if let Some(operation) = operation.filter(|operation| operation.tab.as_ref().and_then(WeakEntity::upgrade).is_none()) {
                 let terminal = operation.terminal.as_ref().ok().cloned();
@@ -936,6 +952,20 @@ impl Settings {
             || editor.source.is_some()
             || editor.path.read(cx).value().trim() != editor.original_command.trim()
             || env_changed;
+        let test_action_state = if path_changed {
+            crate::motion::ActionState::Idle
+        } else {
+            match &test {
+                Some(AgentTest::Running) => crate::motion::ActionState::Pending,
+                Some(AgentTest::Passed(took)) => crate::motion::ActionState::Success(
+                    tf("Connected · {s}s", &[("s", format!("{:.1}", took.as_secs_f32()))]).into(),
+                ),
+                Some(AgentTest::Failed(_)) => {
+                    crate::motion::ActionState::Error(t("Connection failed").into())
+                }
+                None => crate::motion::ActionState::Idle,
+            }
+        };
         let test_line: AnyElement = match test {
             _ if editor.loading => div()
                 .text_size(TEXT)
@@ -953,25 +983,7 @@ impl Settings {
                 .text_color(theme.muted_foreground)
                 .child(t(if env_changed { "Save to test with the new environment." } else { "Save to test the new executable." }))
                 .into_any_element(),
-            Some(AgentTest::Passed(took)) => div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(TEXT)
-                .text_color(theme.success)
-                .child(Icon::new(IconName::CircleCheck).size(ICON).flex_none())
-                .child(tf("Connected · {s}s", &[("s", format!("{:.1}", took.as_secs_f32()))]))
-                .into_any_element(),
-            // The output itself goes below the buttons.
-            Some(AgentTest::Failed(_)) => div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(TEXT)
-                .text_color(theme.danger)
-                .child(Icon::new(IconName::CircleAlert).size(ICON).flex_none())
-                .child(t("Connection failed"))
-                .into_any_element(),
+            // Passed and Failed states now morph directly inside the MorphActionButton.
             _ => div().into_any_element(),
         };
         let label = |text: &'static str| div().w(px(120.)).flex_none().pt(px(6.)).text_size(TEXT).child(t(text));
@@ -1163,16 +1175,17 @@ impl Settings {
                     .items_center()
                     .gap_2()
                     .child(
-                        // Tests what is saved: the executable and arguments a
-                        // new thread would run with.
-                        Button::new("agent-test")
-                            .outline()
-                            .app_label(if testing { t("Testing…") } else { t("Test connection") })
-                            .disabled(testing || !installed || path_changed)
-                            .on_click(cx.listener({
-                                let id = agent.to_string();
-                                move |this, _, _, cx| this.test_agent(id.clone(), cx)
-                            })),
+                        // Tests what is saved: morphs smoothly between Idle / Pending / Connected / Failed.
+                        crate::motion::MorphActionButton::new(
+                            "agent-test",
+                            if testing { t("Testing…") } else { t("Test connection") },
+                        )
+                        .state(test_action_state)
+                        .disabled(!installed || path_changed)
+                        .on_click(cx.listener({
+                            let id = agent.to_string();
+                            move |this, _, _, cx| this.test_agent(id.clone(), cx)
+                        })),
                     )
                     .when_some(cli.filter(|_| !path_changed), |this, path| {
                         // The CLI with the saved environment, in the terminal on
@@ -1309,6 +1322,7 @@ impl Settings {
                 )
             })
             .when_some(test_error, |this, error| {
+                use crate::motion::MotionExt as _;
                 // Agents can print a lot: kept short and scrollable, in the
                 // terminal's font, and selectable to copy.
                 this.child(
@@ -1325,7 +1339,8 @@ impl Settings {
                         .font_family(theme.mono_font_family.clone())
                         .text_size(TEXT)
                         .text_color(theme.foreground.opacity(0.85))
-                        .child(gpui_kit::base::SelectableText::new("agent-test-error", error)),
+                        .child(gpui_kit::base::SelectableText::new("agent-test-error", error))
+                        .enter_panel("agent-test-error-enter"),
                 )
             })
             .when(editor.confirm_delete, |this| {

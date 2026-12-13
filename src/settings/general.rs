@@ -703,9 +703,34 @@ impl Settings {
                 menu
             });
 
+        let motion_pref = crate::motion::preference(cx);
+        let motion_picker = Button::new("appearance-motion")
+            .w(px(140.))
+            .app_label(t(motion_pref.label()))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let selected = crate::motion::preference(cx);
+                for option in crate::motion::MotionPreference::ALL {
+                    menu = menu.item(
+                        style::menu_item(t(option.label()))
+                            .checked(option == selected)
+                            .on_click(move |_, _, cx| {
+                                crate::motion::set_preference(option, cx);
+                            }),
+                    );
+                }
+                menu
+            });
+
         let rows = div()
             .child(Self::row("Font", None, font_picker.into_any_element(), cx))
-            .child(Self::row("Text size", None, size_picker.into_any_element(), cx));
+            .child(Self::row("Text size", None, size_picker.into_any_element(), cx))
+            .child(Self::row(
+                "Motion",
+                Some(t("Control interface transitions and spring animations.").into()),
+                motion_picker.into_any_element(),
+                cx,
+            ));
         div().child(Self::subheading("Typography", cx).mt_0()).child(Self::card(rows, cx))
     }
 

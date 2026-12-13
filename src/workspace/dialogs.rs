@@ -16,6 +16,9 @@ impl Workspace {
         if self.overview_open {
             self.set_overview_open(false, cx);
         }
+        if !self.settings_open {
+            self.settings_epoch = self.settings_epoch.wrapping_add(1);
+        }
         self.settings_open = true;
         cx.notify();
     }

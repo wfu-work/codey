@@ -443,7 +443,9 @@ impl Settings {
             self.watch_devices(cx);
         }
         let tab = self.device_tab;
-        let mut page = div().child(Self::heading("Devices", cx)).child(self.render_device_tabs(cx));
+        let mut page = div()
+            .child(Self::heading("Devices", cx))
+            .child(self.render_device_tabs(window, cx));
         let error = self.device_error.clone().or_else(|| match self.device_state.as_ref().map(|s| &s.login) {
             Some(remote::Login::Failed(err)) => Some(err.clone()),
             _ => None,
@@ -455,12 +457,16 @@ impl Settings {
         for (ix, request) in self.device_state.iter().flat_map(|s| s.requests.iter().cloned()).enumerate() {
             page = page.child(self.render_request(ix, request, cx));
         }
-        match tab {
-            DeviceTab::Account => page.child(self.render_account_connection(window, cx)),
-            DeviceTab::Ssh => page.child(self.render_ssh_servers(window, cx)),
-            DeviceTab::Script => page.child(self.render_script_connection(cx)),
+        let tab_body = match tab {
+            DeviceTab::Account => self.render_account_connection(window, cx).into_any_element(),
+            DeviceTab::Ssh => self.render_ssh_servers(window, cx).into_any_element(),
+            DeviceTab::Script => self.render_script_connection(cx).into_any_element(),
+        };
+        {
+            use crate::motion::MotionExt as _;
+            page.child(div().child(tab_body).enter_fade(("settings-device-tab", tab as usize)))
+                .into_any_element()
         }
-        .into_any_element()
     }
 
     /// A device asking to connect: its name and the security code its
@@ -524,37 +530,57 @@ impl Settings {
     }
 
     /// The tab bar under the Devices heading.
-    pub(super) fn render_device_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_device_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
-            .flex()
-            .items_end()
-            .gap_5()
-            .border_b_1()
-            .border_color(theme.border)
-            .children(DeviceTab::ALL.into_iter().map(|tab| {
-                let selected = self.device_tab == tab;
-                div()
-                    .id(tab.label())
-                    .pb_2()
-                    // Over the bar's own rule, so the selected tab's line replaces it.
-                    .mb(px(-1.))
-                    .border_b_2()
-                    .border_color(if selected { theme.primary } else { gpui_kit::transparent_black() })
-                    .text_size(TEXT)
-                    .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
-                    .cursor_pointer()
-                    .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
-                    .child(t(tab.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.device_tab = tab;
-                        if matches!(tab, DeviceTab::Account | DeviceTab::Script) {
-                            this.load_devices(cx);
-                        }
-                        cx.notify();
-                    }))
-            }))
+        let selected_ix = DeviceTab::ALL.iter().position(|&t| t == self.device_tab);
+        let track = crate::motion::SlidingTrack::new(
+            "settings-device-tabs",
+            crate::motion::SlidingAxis::Horizontal,
+            selected_ix,
+            window,
+            cx,
+        );
+        let ready = track.is_ready();
+        track.observe_container(
+            div()
+                .relative()
+                .flex()
+                .items_end()
+                .gap_5()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(track.underline(theme.primary, px(2.), px(-1.)))
+                .children(DeviceTab::ALL.into_iter().enumerate().map(|(ix, tab)| {
+                    let selected = self.device_tab == tab;
+                    track.observe_item(
+                        ix,
+                        div()
+                            .id(tab.label())
+                            .pb_2()
+                            // Over the bar's own rule, so the selected tab's line replaces it.
+                            .mb(px(-1.))
+                            .border_b_2()
+                            .border_color(if selected && !ready {
+                                theme.primary
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .text_size(TEXT)
+                            .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                            .cursor_pointer()
+                            .when(!selected, |this| this.hover(|this| this.text_color(theme.foreground)))
+                            .child(t(tab.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.device_tab = tab;
+                                if matches!(tab, DeviceTab::Account | DeviceTab::Script) {
+                                    this.load_devices(cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })),
+        )
     }
 
     pub(super) fn error_banner(error: String, cx: &App) -> impl IntoElement {
@@ -806,10 +832,8 @@ impl Settings {
                         .on_click(cx.listener(|this, _, window, cx| this.show_invite_qr(window, cx))),
                 )
                 .child(
-                    Button::new("copy-invite")
-                        .outline()
-                        .app_icon(if self.copied { IconName::Check } else { IconName::Copy })
-                        .app_label(if self.copied { t("Copied") } else { t("Copy") })
+                    crate::motion::ExpandingPill::new("copy-invite", IconName::Copy, t("Copy"), px(84.))
+                        .confirmed(self.copied.then(|| t("Copied").into()))
                         .on_click(cx.listener(|this, _, _, cx| this.copy_invite(cx))),
                 )
                 .into_any_element(),
