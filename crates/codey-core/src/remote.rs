@@ -7,7 +7,7 @@
 //! its agl daemon (`agl`) and its threads (`codey`), and then the
 //! conversation runs on a laptop while the agents run here.
 //!
-//! Signing in is with a codeany.ai account: every Codey signed in to it
+//! Signing in is with a Codey Server account: every Codey signed in to it
 //! is a device of one relay account, and those reach each other with no
 //! pairing.
 //!
@@ -63,7 +63,7 @@ struct Account {
     /// which also covers paired devices while signed out).
     #[serde(default)]
     host: bool,
-    /// The account's sign-in (an email), when it came from codeany.ai.
+    /// The account's sign-in handle (username or email) from Codey Server.
     #[serde(default)]
     account: Option<String>,
 }
@@ -385,10 +385,11 @@ fn link(server: String, credential: DeviceCredential, account: Option<String>, h
     save(&account)?;
     REMOTE_STATE.account_state.lock().unwrap().account = Some(account);
     peer::reset_tickets();
-    if host && peer::share().is_none() {
+    if host {
         peer::set_share(true);
     }
     start_host();
+    crate::ssh::auto_share_connected();
     Ok(())
 }
 
@@ -643,7 +644,7 @@ pub async fn revoke(device_id: String) -> Result<()> {
 
 /// Whether this machine lets its other devices run agents and read threads.
 pub fn hosting() -> bool {
-    peer::share().unwrap_or(false)
+    peer::share().unwrap_or(true)
 }
 
 /// Turn sharing this machine's agents on or off, and remember it.
@@ -953,7 +954,7 @@ fn has_relay_service(info: &RelayDeviceInfo, name: &str) -> bool {
 fn relay_direct_capable(info: &RelayDeviceInfo, peers: &[peer::Peer]) -> bool {
     !info.is_self
         && info.online
-        && (has_relay_service(info, peer::DIRECT_SERVICE) || has_relay_service(info, "codeany.direct"))
+        && has_relay_service(info, peer::DIRECT_SERVICE)
         && !peers.iter().any(|p| !p.pending && p.nex_device_id.as_deref() == Some(info.id.as_str()))
 }
 
@@ -994,7 +995,6 @@ pub async fn devices() -> Result<Vec<Device>> {
                         let pid = p.id().trim_start_matches("peer:").to_string();
                         p.nex_device_id.as_deref() == Some(info.id.as_str())
                             || has_relay_service(&info, &format!("codey.id.{pid}"))
-                            || has_relay_service(&info, &format!("codeany.id.{pid}"))
                     })
                     .cloned();
                 if let Some(p) = &peer {
@@ -1005,8 +1005,7 @@ pub async fn devices() -> Result<Vec<Device>> {
                 }
                 let paired = peer.as_ref().is_some_and(|p| !p.pending);
                 let shares = has_relay_service(&info, SERVICE)
-                    || has_relay_service(&info, HOST_MARKER)
-                    || has_relay_service(&info, "codeany.host");
+                    || has_relay_service(&info, HOST_MARKER);
                 // A paired device answers by its key, any other by its ticket.
                 let direct = match &peer {
                     Some(p) => peer::direct_status(&p.public_key),
@@ -1028,7 +1027,6 @@ pub async fn devices() -> Result<Vec<Device>> {
                 let server = if info.is_self {
                     !cfg!(feature = "app")
                 } else if has_relay_service(&info, SERVER_MARKER)
-                    || has_relay_service(&info, "codeany.server")
                     || self_update
                 {
                     peer::mark_server(&info.id);
@@ -1323,7 +1321,7 @@ pub fn cancel_login() {
     REMOTE_STATE.cancel_login();
 }
 
-/// Start "Sign in with codeany.ai": listen on a loopback port and return
+/// Start "Sign in to Codey Server": listen on a loopback port and return
 /// the page to open in the browser. [`login_status`] follows it.
 pub async fn start_login(host: bool) -> Result<String> {
     cancel_login();
@@ -1501,7 +1499,7 @@ async fn respond(socket: &mut tokio::net::TcpStream, status: u16, message: &str)
     socket.shutdown().await
 }
 
-/// Complete an OAuth codeany.ai login on this running core (used by `codey login`).
+/// Complete an OAuth Codey Server login on this running core (used by `codey login`).
 pub async fn complete_login(code: &str, state: &str, host: bool, force: bool) -> Result<Status> {
     let (server, credential, account) = exchange(code, state).await?;
     if !force && REMOTE_STATE.account_state.lock().unwrap().account.is_some() {
@@ -1695,7 +1693,7 @@ async fn run_login_cli(force: bool) -> Result<()> {
                 && let Some(status) = state.account
             {
                 let who = status.account.as_deref().unwrap_or(&status.device_id);
-                println!("Already signed in to codeany.ai ({who}). Use `codey login --force` to sign in again.");
+                println!("Already signed in to Codey Server ({who}). Use `codey login --force` to sign in again.");
                 return Ok(());
             }
         } else if let Ok(text) = std::fs::read_to_string(path())
@@ -1704,7 +1702,7 @@ async fn run_login_cli(force: bool) -> Result<()> {
             && client.whoami().await.is_ok()
         {
             let who = saved.account.as_deref().unwrap_or(&saved.credential.device_id);
-            println!("Already signed in to codeany.ai ({who}). Use `codey login --force` to sign in again.");
+            println!("Already signed in to Codey Server ({who}). Use `codey login --force` to sign in again.");
             return Ok(());
         }
     }
@@ -1765,7 +1763,7 @@ async fn run_login_cli(force: bool) -> Result<()> {
                         let page = format!("Signed in as {}. You can return to Codey.", device_name_or(&name));
                         let _ = respond(&mut socket, 200, &page).await;
                         let who = email.map(|e| format!(" ({e})")).unwrap_or_default();
-                        println!("\nSigned in to codeany.ai{who} as {name}.");
+                        println!("\nSigned in to Codey Server{who} as {name}.");
                         println!("This machine will appear in Settings → Devices in Codey.");
                         return Ok(());
                     }
@@ -1789,7 +1787,7 @@ async fn run_login_cli(force: bool) -> Result<()> {
                     Ok(Some(code)) => {
                         let email = finish_cli_login(&code, &state, force, daemon_running).await?;
                         let who = email.map(|e| format!(" ({e})")).unwrap_or_default();
-                        println!("Signed in to codeany.ai{who} as {name}.");
+                        println!("Signed in to Codey Server{who} as {name}.");
                         println!("This machine will appear in Settings → Devices in Codey.");
                         return Ok(());
                     }

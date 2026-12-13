@@ -14,7 +14,20 @@ impl Render for TerminalView {
             .filter_map(|ch| window.text_system().advance(font_id, font_size, ch).ok())
             .fold(font_size * 0.55, |width, advance| width.max(advance.width));
 
-        let (cells, cursor) = self.visible_cells(&font, cx);
+        self.link_modifier_down = super::input::link_modifier_active(&window.modifiers());
+        let link_active = self.link_modifier_down;
+        let (bg_spans, segments, cursor) = self.visible_cells(&font, link_active, cx);
+        let mouse_reporting = self.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+        let link_cursor = self.hovered_link.is_some() && link_active;
+        let hovered_hint = self.hovered_link.as_ref().and_then(|link| {
+            let &(first_row, first_col, _) = link.spans.first()?;
+            let &(last_row, _, _) = link.spans.last()?;
+            Some((first_row, last_row, first_col, link.url.clone()))
+        });
+        let device_label = self
+            .machine
+            .as_deref()
+            .map(crate::surfaces::preview::device_display_name);
         let focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_input = view.clone();
@@ -36,12 +49,27 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_tab))
             .on_action(cx.listener(Self::send_shift_tab))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_hover(cx.listener(Self::on_hover))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .cursor(CursorStyle::IBeam)
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .cursor(if link_cursor {
+                CursorStyle::PointingHand
+            } else if mouse_reporting {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .child(
                 div()
                     .relative()
@@ -62,21 +90,60 @@ impl Render for TerminalView {
                                     ElementInputHandler::new(bounds, view_for_input.clone()),
                                     cx,
                                 );
-                                for cell in cells {
-                                    let origin = bounds.origin + point(
-                                        cell_width * cell.column as f32,
-                                        cell_height * cell.row as f32,
-                                    );
-                                    let width = cell_width * cell.width_in_cells;
-                                    let cell_bounds = Bounds::new(origin, size(width, cell_height));
-                                    if let Some(background) = cell.run.background_color {
-                                        window.paint_quad(fill(cell_bounds, background));
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    // Pass 1: paint merged horizontal background spans.
+                                    for span in bg_spans {
+                                        let origin = bounds.origin + point(
+                                            cell_width * span.start_col as f32,
+                                            cell_height * span.row as f32,
+                                        );
+                                        let width = cell_width * span.width_in_cells;
+                                        window.paint_quad(fill(
+                                            Bounds::new(origin, size(width, cell_height)),
+                                            span.color,
+                                        ));
                                     }
-                                    let line = window.text_system().shape_line(cell.text, font_size, &[cell.run], None);
-                                    window.with_content_mask(Some(ContentMask { bounds: cell_bounds }), |window| {
-                                        let _ = line.paint(origin, cell_height, TextAlign::Center, Some(width), window, cx);
-                                    });
-                                }
+                                    // Pass 2: paint row-batched segments (with force_width = cell_width
+                                    // hitting GPUI's LineLayoutCache) and centered wide/combining cells.
+                                    for seg in segments {
+                                        let origin = bounds.origin + point(
+                                            cell_width * seg.start_col as f32,
+                                            cell_height * seg.row as f32,
+                                        );
+                                        if let Some(width_in_cells) = seg.single_cell_width {
+                                            let width = cell_width * width_in_cells;
+                                            let line = window.text_system().shape_line(
+                                                seg.text,
+                                                font_size,
+                                                &seg.runs,
+                                                None,
+                                            );
+                                            let _ = line.paint(
+                                                origin,
+                                                cell_height,
+                                                TextAlign::Center,
+                                                Some(width),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            let line = window.text_system().shape_line(
+                                                seg.text,
+                                                font_size,
+                                                &seg.runs,
+                                                Some(cell_width),
+                                            );
+                                            let _ = line.paint(
+                                                origin,
+                                                cell_height,
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                });
                             },
                         )
                         .absolute()
@@ -122,6 +189,83 @@ impl Render for TerminalView {
                                 .border_color(theme.caret)
                                 .whitespace_nowrap()
                                 .child(marked_text),
+                        )
+                    })
+                    .when_some(hovered_hint, |this, (first_row, last_row, first_col, url)| {
+                        let hint_height = px(24.);
+                        let gap = px(4.);
+                        let top = if first_row > 0 {
+                            (cell_height * first_row as f32 - hint_height - gap).max(px(2.))
+                        } else {
+                            cell_height * (last_row + 1) as f32 + gap
+                        };
+                        let max_left = (self.bounds.size.width - px(260.)).max(px(0.));
+                        let left = (cell_width * first_col as f32).min(max_left);
+                        let action_label = if cfg!(target_os = "macos") {
+                            crate::i18n::t("⌘ + Click to open in Browser")
+                        } else {
+                            crate::i18n::t("Ctrl + Click to open in Browser")
+                        };
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(left)
+                                .top(top)
+                                .h(hint_height)
+                                .max_w(px(420.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(if link_active { theme.primary.opacity(0.6) } else { theme.border })
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .font_family(theme.font_family.clone())
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if link_active { theme.primary } else { theme.foreground })
+                                        .child(action_label),
+                                )
+                                .when_some(device_label.clone(), |pill, device| {
+                                    pill.child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("· {device}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(url),
+                                ),
+                        )
+                    })
+                    .when(self.reconnecting && !self.exited, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .bottom_1()
+                                .right_2()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(theme.popover.opacity(0.92))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.45))
+                                .font_family(theme.font_family.clone())
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .text_color(theme.warning)
+                                .child(crate::i18n::t("Reconnecting…")),
                         )
                     })
                     .when(self.exited, |this| {

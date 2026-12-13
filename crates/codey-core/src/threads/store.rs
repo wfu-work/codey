@@ -130,6 +130,12 @@ pub struct Store {
     /// The interface language's tag, or `None` to follow the system.
     #[serde(default)]
     pub language: Option<String>,
+    /// Auto-archive inactive threads after this many days (`None` disables).
+    #[serde(default = "default_auto_archive_days")]
+    pub auto_archive_days: Option<u16>,
+    /// When to compact idle Claude threads over 200k tokens.
+    #[serde(default)]
+    pub idle_compaction: super::IdleCompaction,
     #[serde(default)]
     pub flat_project_threads: bool,
     #[serde(default)]
@@ -383,6 +389,10 @@ pub(super) fn default_access() -> String {
     "full".into()
 }
 
+fn default_auto_archive_days() -> Option<u16> {
+    super::DEFAULT_AUTO_ARCHIVE_DAYS
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -402,6 +412,8 @@ impl Default for Store {
             sidebar_tabs: SidebarTabs::default(),
             sidebar_layout: SidebarLayout::default(),
             language: None,
+            auto_archive_days: super::DEFAULT_AUTO_ARCHIVE_DAYS,
+            idle_compaction: super::IdleCompaction::default(),
             flat_project_threads: false,
             project_sort: ProjectSort::default(),
             agent_args: HashMap::new(),
@@ -515,6 +527,10 @@ impl Store {
                 machine: db.setting("machine").flatten(),
                 tabs: db.setting("tabs").unwrap_or_default(),
                 language: db.setting("language").flatten(),
+                auto_archive_days: db
+                    .setting::<Option<u16>>("auto_archive_days")
+                    .unwrap_or(super::DEFAULT_AUTO_ARCHIVE_DAYS),
+                idle_compaction: db.setting("idle_compaction").unwrap_or_default(),
                 flat_project_threads: db.setting("flat_project_threads").unwrap_or_default(),
                 project_sort: db.setting("project_sort").unwrap_or_default(),
                 agent_args: db.setting("agent_args").unwrap_or_default(),
@@ -702,6 +718,8 @@ impl Store {
         db.set_setting("machine", &self.machine);
         db.set_setting("tabs", &self.tabs);
         db.set_setting("language", &self.language);
+        db.set_setting("auto_archive_days", &self.auto_archive_days);
+        db.set_setting("idle_compaction", &self.idle_compaction);
         db.set_setting("flat_project_threads", &self.flat_project_threads);
         db.set_setting("project_sort", &self.project_sort);
         db.set_setting("agent_args", &self.agent_args);

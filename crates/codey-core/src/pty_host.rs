@@ -95,6 +95,374 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Tracks DEC private terminal modes (alt screen, mouse reporting, SGR/UTF-8
+/// mouse encoding, alternate scroll, application cursor, bracketed paste) from
+/// scrollback bytes evicted out of the bounded mux replay ring buffer, so a
+/// reattaching client still restores active TUI modes.
+#[cfg(any(unix, test))]
+#[derive(Clone, Debug)]
+struct EvictedDecModes {
+    state: DecModeScanState,
+    current_param: Option<u16>,
+    params: Vec<u16>,
+    app_cursor: bool,
+    alt_screen: bool,
+    mouse_mode: EvictedMouseMode,
+    mouse_encoding: EvictedMouseEncoding,
+    alternate_scroll: bool,
+    bracketed_paste: bool,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecModeScanState {
+    Ground,
+    Esc,
+    CsiStart,
+    CsiPrivate,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictedMouseMode {
+    None,
+    Click,
+    Drag,
+    Motion,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictedMouseEncoding {
+    Normal,
+    Utf8,
+    Sgr,
+}
+
+#[cfg(any(unix, test))]
+impl Default for EvictedDecModes {
+    fn default() -> Self {
+        Self {
+            state: DecModeScanState::Ground,
+            current_param: None,
+            params: Vec::new(),
+            app_cursor: false,
+            alt_screen: false,
+            mouse_mode: EvictedMouseMode::None,
+            mouse_encoding: EvictedMouseEncoding::Normal,
+            alternate_scroll: true,
+            bracketed_paste: false,
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+impl EvictedDecModes {
+    fn reset_modes(&mut self) {
+        self.app_cursor = false;
+        self.alt_screen = false;
+        self.mouse_mode = EvictedMouseMode::None;
+        self.mouse_encoding = EvictedMouseEncoding::Normal;
+        self.alternate_scroll = true;
+        self.bracketed_paste = false;
+    }
+
+    fn advance_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.advance(b);
+        }
+    }
+
+    fn advance(&mut self, byte: u8) {
+        match self.state {
+            DecModeScanState::Ground => {
+                if byte == 0x1b {
+                    self.state = DecModeScanState::Esc;
+                }
+            }
+            DecModeScanState::Esc => match byte {
+                b'[' => self.state = DecModeScanState::CsiStart,
+                b'c' => {
+                    self.reset_modes();
+                    self.state = DecModeScanState::Ground;
+                }
+                0x1b => {}
+                _ => self.state = DecModeScanState::Ground,
+            },
+            DecModeScanState::CsiStart => match byte {
+                b'?' => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::CsiPrivate;
+                }
+                0x1b => self.state = DecModeScanState::Esc,
+                _ => self.state = DecModeScanState::Ground,
+            },
+            DecModeScanState::CsiPrivate => match byte {
+                b'0'..=b'9' => {
+                    let digit = (byte - b'0') as u16;
+                    self.current_param = Some(
+                        self.current_param
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(digit),
+                    );
+                }
+                b';' => {
+                    if self.params.len() < 16 {
+                        self.params.push(self.current_param.take().unwrap_or(0));
+                    } else {
+                        self.current_param = None;
+                    }
+                }
+                b'h' | b'l' => {
+                    if let Some(p) = self.current_param.take()
+                        && self.params.len() < 16
+                    {
+                        self.params.push(p);
+                    }
+                    let enable = byte == b'h';
+                    let count = self.params.len();
+                    for i in 0..count {
+                        let param = self.params[i];
+                        self.apply_mode(param, enable);
+                    }
+                    self.params.clear();
+                    self.state = DecModeScanState::Ground;
+                }
+                0x1b => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::Esc;
+                }
+                _ => {
+                    self.params.clear();
+                    self.current_param = None;
+                    self.state = DecModeScanState::Ground;
+                }
+            },
+        }
+    }
+
+    fn apply_mode(&mut self, param: u16, enable: bool) {
+        match param {
+            1 => self.app_cursor = enable,
+            47 | 1047 | 1049 => self.alt_screen = enable,
+            1000 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Click
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1002 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Drag
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1003 => {
+                self.mouse_mode = if enable {
+                    EvictedMouseMode::Motion
+                } else {
+                    EvictedMouseMode::None
+                };
+            }
+            1005 => {
+                if enable {
+                    self.mouse_encoding = EvictedMouseEncoding::Utf8;
+                } else if self.mouse_encoding == EvictedMouseEncoding::Utf8 {
+                    self.mouse_encoding = EvictedMouseEncoding::Normal;
+                }
+            }
+            1006 => {
+                if enable {
+                    self.mouse_encoding = EvictedMouseEncoding::Sgr;
+                } else if self.mouse_encoding == EvictedMouseEncoding::Sgr {
+                    self.mouse_encoding = EvictedMouseEncoding::Normal;
+                }
+            }
+            1007 => self.alternate_scroll = enable,
+            2004 => self.bracketed_paste = enable,
+            _ => {}
+        }
+    }
+
+    fn prefix_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.alt_screen {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        if self.app_cursor {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        match self.mouse_mode {
+            EvictedMouseMode::None => {}
+            EvictedMouseMode::Click => out.extend_from_slice(b"\x1b[?1000h"),
+            EvictedMouseMode::Drag => out.extend_from_slice(b"\x1b[?1002h"),
+            EvictedMouseMode::Motion => out.extend_from_slice(b"\x1b[?1003h"),
+        }
+        match self.mouse_encoding {
+            EvictedMouseEncoding::Normal => {}
+            EvictedMouseEncoding::Utf8 => out.extend_from_slice(b"\x1b[?1005h"),
+            EvictedMouseEncoding::Sgr => out.extend_from_slice(b"\x1b[?1006h"),
+        }
+        if !self.alternate_scroll {
+            out.extend_from_slice(b"\x1b[?1007l");
+        }
+        if self.bracketed_paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        out
+    }
+}
+
+#[cfg(any(unix, test))]
+fn push_mux_scrollback(
+    scrollback: &mut VecDeque<u8>,
+    evicted_modes: &mut EvictedDecModes,
+    chunk: &[u8],
+    limit: usize,
+) -> usize {
+    if chunk.len() >= limit {
+        let prev_len = scrollback.len();
+        for b in scrollback.drain(..) {
+            evicted_modes.advance(b);
+        }
+        let split = chunk.len() - limit;
+        evicted_modes.advance_slice(&chunk[..split]);
+        scrollback.extend(&chunk[split..]);
+        return prev_len.saturating_add(split);
+    }
+    let overflow = scrollback
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(limit);
+    let mut evicted = 0;
+    if overflow > 0 {
+        let drain = overflow.min(scrollback.len());
+        for b in scrollback.drain(..drain) {
+            evicted_modes.advance(b);
+        }
+        evicted = drain;
+    }
+    scrollback.extend(chunk);
+    evicted
+}
+
+#[cfg(any(unix, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplaySnapshot {
+    bytes: Vec<u8>,
+    initial_size: (u16, u16),
+    current_size: (u16, u16),
+    /// Byte offsets into `bytes` where the PTY dimensions changed to `(cols, rows)`.
+    resizes: Vec<(usize, u16, u16)>,
+}
+
+/// Bounded raw PTY scrollback ring buffer that preserves:
+/// 1. DEC private modes evicted from the front (`EvictedDecModes`), and
+/// 2. The PTY `(cols, rows)` timeline (`start_size` at the start of the
+///    retained buffer plus `(byte_offset, cols, rows)` resize checkpoints),
+/// so reattaching clients replay historical bytes at the exact dimensions they
+/// were produced under before resizing to the live pane size.
+#[cfg(any(unix, test))]
+struct MuxScrollback {
+    bytes: VecDeque<u8>,
+    evicted_modes: EvictedDecModes,
+    start_offset: u64,
+    start_size: (u16, u16),
+    current_size: (u16, u16),
+    resizes: VecDeque<(u64, u16, u16)>,
+}
+
+#[cfg(any(unix, test))]
+impl MuxScrollback {
+    fn new(initial_size: (u16, u16)) -> Self {
+        Self {
+            bytes: VecDeque::with_capacity(64 * 1024),
+            evicted_modes: EvictedDecModes::default(),
+            start_offset: 0,
+            start_size: initial_size,
+            current_size: initial_size,
+            resizes: VecDeque::new(),
+        }
+    }
+
+    fn end_offset(&self) -> u64 {
+        self.start_offset.saturating_add(self.bytes.len() as u64)
+    }
+
+    fn push(&mut self, chunk: &[u8], limit: usize) {
+        let evicted = push_mux_scrollback(&mut self.bytes, &mut self.evicted_modes, chunk, limit);
+        if evicted > 0 {
+            self.start_offset = self.start_offset.saturating_add(evicted as u64);
+            while let Some(&(off, cols, rows)) = self.resizes.front() {
+                if off <= self.start_offset {
+                    self.start_size = (cols, rows);
+                    self.resizes.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn record_resize(&mut self, size: (u16, u16)) {
+        if self.current_size == size {
+            return;
+        }
+        self.current_size = size;
+        let offset = self.end_offset();
+        if offset == self.start_offset {
+            self.start_size = size;
+            self.resizes.clear();
+            return;
+        }
+        if let Some(last) = self.resizes.back_mut()
+            && last.0 == offset
+        {
+            last.1 = size.0;
+            last.2 = size.1;
+            return;
+        }
+        self.resizes.push_back((offset, size.0, size.1));
+    }
+
+    fn tail_bytes(&self, max_len: usize) -> Vec<u8> {
+        let take = self.bytes.len().min(max_len);
+        self.bytes
+            .iter()
+            .skip(self.bytes.len() - take)
+            .copied()
+            .collect()
+    }
+
+    fn snapshot(&self) -> ReplaySnapshot {
+        let prefix = self.evicted_modes.prefix_bytes();
+        let prefix_len = prefix.len();
+        let mut bytes = prefix;
+        bytes.reserve(self.bytes.len());
+        bytes.extend(self.bytes.iter().copied());
+        let resizes = self
+            .resizes
+            .iter()
+            .filter_map(|&(off, cols, rows)| {
+                let rel = usize::try_from(off.checked_sub(self.start_offset)?).ok()?;
+                let pos = prefix_len.checked_add(rel)?;
+                (pos <= bytes.len()).then_some((pos, cols, rows))
+            })
+            .collect();
+        ReplaySnapshot {
+            bytes,
+            initial_size: self.start_size,
+            current_size: self.current_size,
+            resizes,
+        }
+    }
+}
+
 /// Strip ANSI CSI/OSC escape sequences and carriage-return overwrites to yield
 /// clean readable text for `codey term read`.
 pub fn strip_ansi(bytes: &[u8]) -> String {
@@ -186,6 +554,67 @@ fn extract_osc_title(bytes: &[u8]) -> Option<String> {
             rest = &body[end..];
         } else {
             break;
+        }
+    }
+    last
+}
+
+/// Percent-decode a file URI path (e.g. `my%20dir` → `my dir`).
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract the last OSC 7 working directory (`\x1b]7;file://host/path\x07`) from a raw PTY chunk.
+fn extract_osc_cwd(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut last = None;
+    let mut rest = text.as_ref();
+    while let Some(idx) = rest.find("\x1b]") {
+        rest = &rest[idx + 2..];
+        let Some(body) = rest.strip_prefix("7;") else {
+            continue;
+        };
+        let end = body
+            .find('\x07')
+            .into_iter()
+            .chain(body.find("\x1b\\"))
+            .min();
+        let Some(end) = end else { break };
+        let uri = body[..end].trim();
+        rest = &body[end..];
+        let raw_path = if let Some(after_scheme) = uri.strip_prefix("file://") {
+            after_scheme.find('/').map(|slash| &after_scheme[slash..])
+        } else if uri.starts_with('/') {
+            Some(uri)
+        } else {
+            None
+        };
+        if let Some(raw_path) = raw_path {
+            let decoded = percent_decode_path(raw_path);
+            let normalized = if decoded.len() > 1 {
+                decoded.trim_end_matches('/').to_string()
+            } else {
+                decoded
+            };
+            if normalized.starts_with('/') {
+                last = Some(normalized);
+            }
         }
     }
     last
@@ -347,6 +776,87 @@ fn now_epoch_secs() -> u64 {
 /// The service another device asks for.
 pub const SERVICE: &str = "codey.pty";
 
+/// Wire protocol version for the standalone persistent `codey pty-daemon`.
+/// Keeping this independent of the Codey desktop/core release version lets
+/// running terminals survive desktop restarts, upgrades, and `codey serve` restarts.
+pub const DAEMON_PROTOCOL: u64 = 1;
+
+static DAEMON_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static IS_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+    pub protocol: u64,
+    #[serde(default)]
+    pub version: String,
+}
+
+pub fn daemon_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.json")
+}
+
+fn daemon_lock_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.lock")
+}
+
+fn daemon_log_file() -> std::path::PathBuf {
+    crate::paths::home().join("pty-daemon.log")
+}
+
+pub fn read_daemon_info() -> Option<DaemonInfo> {
+    let bytes = std::fs::read(daemon_file()).ok()?;
+    let info: DaemonInfo = serde_json::from_slice(&bytes).ok()?;
+    if info.protocol != DAEMON_PROTOCOL || info.port == 0 || info.token.is_empty() {
+        return None;
+    }
+    if !crate::device_cli::pid_alive(info.pid) {
+        return None;
+    }
+    Some(info)
+}
+
+fn remove_daemon_file_if_pid(pid: u32) {
+    let path = daemon_file();
+    let ours = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DaemonInfo>(&bytes).ok())
+        .is_some_and(|info| info.pid == pid);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn probe_daemon_url(info: &DaemonInfo) -> Option<String> {
+    let addr = ("127.0.0.1", info.port);
+    tokio::time::timeout(std::time::Duration::from_millis(300), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    Some(format!("ws://127.0.0.1:{}/pty?token={}", info.port, info.token))
+}
+
+fn use_standalone_daemon() -> bool {
+    cfg!(unix)
+        && !cfg!(test)
+        && !IS_DAEMON.load(std::sync::atomic::Ordering::Acquire)
+        && std::env::var_os("CODEY_EMBEDDED_PTY").is_none()
+}
+
+/// Returns the URL of an already-running local PTY daemon (or embedded listener)
+/// without spawning a new daemon if none is active yet.
+pub async fn existing_daemon_url() -> Option<String> {
+    if use_standalone_daemon()
+        && let Some(info) = read_daemon_info()
+        && let Some(url) = probe_daemon_url(&info).await
+    {
+        return Some(url);
+    }
+    PTY_HOST_STATE.url.lock().await.clone()
+}
+
 /// Encapsulated runtime state for the PTY host (local WebSocket URL and
 /// persistent mux session revision clock). Can be instantiated standalone in tests.
 pub struct PtyHostState {
@@ -384,7 +894,78 @@ impl Default for PtyHostState {
 static PTY_HOST_STATE: LazyLock<PtyHostState> = LazyLock::new(PtyHostState::new);
 
 /// The local URL of the shell service, started on first use.
+///
+/// On Unix desktop/server builds this connects to (or spawns) the standalone
+/// persistent `codey pty-daemon` so running terminal panes survive desktop
+/// restarts, upgrades, and `codey serve` restarts.
 pub async fn server_url() -> Result<String> {
+    if use_standalone_daemon() {
+        let _guard = DAEMON_START.lock().await;
+        if let Some(info) = read_daemon_info()
+            && let Some(url) = probe_daemon_url(&info).await
+        {
+            return Ok(url);
+        }
+        match ensure_standalone_daemon().await {
+            Ok(url) => return Ok(url),
+            Err(err) => {
+                eprintln!(
+                    "codey: could not start standalone pty-daemon ({err:#}); falling back to in-process pty"
+                );
+            }
+        }
+    }
+    embedded_server_url().await
+}
+
+#[cfg(unix)]
+async fn ensure_standalone_daemon() -> Result<String> {
+    use std::process::Stdio;
+    let home = crate::paths::home();
+    let _ = std::fs::create_dir_all(&home);
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(daemon_log_file())
+        .context("open pty-daemon.log")?;
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let mut cmd = crate::command(exe);
+    cmd.arg("pty-daemon");
+    cmd.env("CODEY_HOME", &home);
+    // Restore the user's real agent env vars (CODEX_HOME, CLAUDE_CONFIG_DIR, …)
+    // in case `codey serve` is the process spawning `pty-daemon`.
+    crate::agl_bridge::restore_agent_env(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let mut child = cmd.spawn().context("spawn codey pty-daemon")?;
+    // Reap in background if it exits before us; if we exit first, init/launchd adopts it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(info) = read_daemon_info()
+            && let Some(url) = probe_daemon_url(&info).await
+        {
+            return Ok(url);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    anyhow::bail!(
+        "timed out waiting for pty-daemon (see {})",
+        daemon_log_file().display()
+    )
+}
+
+#[cfg(not(unix))]
+async fn ensure_standalone_daemon() -> Result<String> {
+    anyhow::bail!("standalone pty-daemon is only supported on Unix")
+}
+
+/// Start (or reuse) an in-process PTY WebSocket listener.
+async fn embedded_server_url() -> Result<String> {
     let mut started = PTY_HOST_STATE.url.lock().await;
     if let Some(url) = started.clone() {
         return Ok(url);
@@ -396,52 +977,339 @@ pub async fn server_url() -> Result<String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let url = format!("ws://127.0.0.1:{port}/pty?token={token}");
     runtime.spawn(async move {
-        loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(err) => {
-                    eprintln!("codey: pty listener accept error: {err}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let token = token.clone();
-            tokio::spawn(async move {
-                use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-                #[allow(clippy::result_large_err)]
-                let check = |req: &Request, resp: Response| {
-                    let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
-                    if ok {
-                        Ok(resp)
-                    } else {
-                        let mut refused = ErrorResponse::new(None);
-                        *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-                        Err(refused)
-                    }
-                };
-                if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
-                    serve(ws).await;
-                }
-            });
-        }
+        serve_listener(listener, token).await;
     });
     *started = Some(url.clone());
     Ok(url)
 }
 
+async fn serve_listener(listener: TcpListener, token: String) {
+    loop {
+        let (socket, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                eprintln!("codey: pty listener accept error: {err}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let token = token.clone();
+        tokio::spawn(async move {
+            use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+            #[allow(clippy::result_large_err)]
+            let check = |req: &Request, resp: Response| {
+                let ok = req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv == format!("token={token}")));
+                if ok {
+                    Ok(resp)
+                } else {
+                    let mut refused = ErrorResponse::new(None);
+                    *refused.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                    Err(refused)
+                }
+            };
+            if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
+                serve(ws).await;
+            }
+        });
+    }
+}
+
+/// Run the standalone persistent terminal multiplexer daemon (`codey pty-daemon`).
+/// Survives desktop restarts, upgrades, and `codey serve` restarts.
+#[cfg(unix)]
+pub fn run_daemon() -> i32 {
+    IS_DAEMON.store(true, std::sync::atomic::Ordering::Release);
+    crate::serve::raise_nofile_limit();
+
+    let lock_path = daemon_lock_file();
+    if let Some(dir) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("codey pty-daemon: cannot open {}: {err}", lock_path.display());
+            return 1;
+        }
+    };
+    let mut locked = false;
+    for attempt in 0..10 {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if read_daemon_info().is_some() {
+                    return 0;
+                }
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                eprintln!("codey pty-daemon: lock error: {err}");
+                return 1;
+            }
+        }
+    }
+    if !locked {
+        return if read_daemon_info().is_some() { 0 } else { 1 };
+    }
+
+    struct DaemonFileGuard(u32);
+    impl Drop for DaemonFileGuard {
+        fn drop(&mut self) {
+            remove_daemon_file_if_pid(self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let code = crate::agl_bridge::runtime().block_on(async move {
+        let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("codey pty-daemon: bind failed: {err}");
+                return 1;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                eprintln!("codey pty-daemon: local_addr failed: {err}");
+                return 1;
+            }
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let info = DaemonInfo {
+            pid,
+            port,
+            token: token.clone(),
+            protocol: DAEMON_PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        if let Err(err) = agl::config::write_private(
+            &daemon_file(),
+            &serde_json::to_vec(&info).unwrap_or_default(),
+        ) {
+            eprintln!("codey pty-daemon: write daemon file failed: {err:#}");
+            return 1;
+        }
+        let _guard = DaemonFileGuard(pid);
+        let url = format!("ws://127.0.0.1:{port}/pty?token={token}");
+        *PTY_HOST_STATE.url.lock().await = Some(url);
+
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = serve_listener(listener, token) => 0,
+            _ = terminate => 0,
+            _ = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => 0,
+        }
+    });
+    drop(lock_file);
+    code
+}
+
+#[cfg(not(unix))]
+pub fn run_daemon() -> i32 {
+    eprintln!("codey: standalone pty-daemon is only supported on Unix");
+    1
+}
+
+/// Explicitly stop the standalone persistent PTY daemon (terminating its live shells).
+#[cfg(unix)]
+pub fn stop_daemon() -> Result<bool> {
+    let Some(info) = read_daemon_info() else {
+        let _ = std::fs::remove_file(daemon_file());
+        return Ok(false);
+    };
+    let pid = info.pid;
+    // SAFETY: `pid` came from our private `pty-daemon.json` and passed `pid_alive`.
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !crate::device_cli::pid_alive(pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    remove_daemon_file_if_pid(pid);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn stop_daemon() -> Result<bool> {
+    Ok(false)
+}
+
+/// Proxy an incoming `/pty` WebSocket (e.g. from `sync`'s SSH/remote route) to
+/// the standalone `pty-daemon`, or serve it directly when running in-process.
+pub async fn proxy_or_serve(ws: WebSocketStream<TcpStream>) {
+    if !use_standalone_daemon() {
+        serve(ws).await;
+        return;
+    }
+    let Ok(url) = server_url().await else {
+        serve(ws).await;
+        return;
+    };
+    let Ok((upstream, _)) = tokio_tungstenite::connect_async(url.as_str()).await else {
+        serve(ws).await;
+        return;
+    };
+    let (mut client_tx, mut client_rx) = ws.split();
+    let (mut up_tx, mut up_rx) = upstream.split();
+    loop {
+        tokio::select! {
+            msg = client_rx.next() => match msg {
+                Some(Ok(m)) => {
+                    if !ws_send(&mut up_tx, m).await {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            msg = up_rx.next() => match msg {
+                Some(Ok(m)) => {
+                    if !ws_send(&mut client_tx, m).await {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+        }
+    }
+    ws_close(&mut client_tx).await;
+    ws_close(&mut up_tx).await;
+}
+
+/// Single JSON request/response against a running PTY WebSocket server.
+pub async fn rpc_call(url: &str, payload: Value) -> Result<Value> {
+    rpc_call_timeout(url, payload, std::time::Duration::from_secs(5)).await
+}
+
+async fn rpc_call_timeout(
+    url: &str,
+    payload: Value,
+    timeout: std::time::Duration,
+) -> Result<Value> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .context("connect to pty-daemon")?;
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .context("send pty-daemon request")?;
+    let reply = tokio::time::timeout(timeout, ws.next())
+        .await
+        .context("pty-daemon request timed out")?
+        .context("pty-daemon closed connection")??;
+    let _ = ws.close(None).await;
+    let text = match reply {
+        Message::Text(t) => t.to_string(),
+        other => anyhow::bail!("unexpected pty-daemon reply: {other:?}"),
+    };
+    let value: Value = serde_json::from_str(&text).context("parse pty-daemon reply")?;
+    if let Some(err) = value["error"].as_str() {
+        anyhow::bail!("{err}");
+    }
+    Ok(value)
+}
+
+/// Maximum time a single WebSocket write may block before treating the client as stalled.
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const WS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn ws_send<S>(sink: &mut S, msg: Message) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_close<S>(sink: &mut S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
+}
+
 pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
     // The first message selects either an ephemeral shell (`open`) or a
-    // persistent multiplexer command (`attach`, `list`, `send`, `read`, `kill`, `set_status`).
+    // persistent multiplexer command (`attach`, `list`, `watch`, `send`, `read`, `kill`, `set_status`, `ping`).
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await;
     let Ok(Some(Ok(Message::Text(text)))) = first else { return };
     let request: Value = serde_json::from_str(&text).unwrap_or_default();
+
+    if request.get("ping").is_some_and(|v| v.as_bool() == Some(true) || v.is_object()) {
+        let _ = ws_send(
+            &mut ws,
+            Message::Text(
+                json!({
+                    "ok": true,
+                    "pid": std::process::id(),
+                    "protocol": DAEMON_PROTOCOL,
+                    "version": env!("CARGO_PKG_VERSION"),
+                })
+                .to_string()
+                .into(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    if request["watch"].is_object() {
+        let since = request["watch"]["since"].as_u64().unwrap_or(0);
+        let timeout_ms = request["watch"]["timeout_ms"]
+            .as_u64()
+            .unwrap_or(15_000)
+            .clamp(100, 30_000);
+        let (revision, changed, sessions) = watch_local_sessions(since, timeout_ms).await;
+        let _ = ws_send(
+            &mut ws,
+            Message::Text(
+                json!({
+                    "ok": true,
+                    "revision": revision,
+                    "changed": changed,
+                    "sessions": sessions,
+                })
+                .to_string()
+                .into(),
+            ),
+        )
+        .await;
+        return;
+    }
 
     if request["open"].is_object() {
         let open = &request["open"];
         let cwd = match resolve_cwd(open) {
             Ok(cwd) => cwd,
             Err(error) => {
-                let _ = ws.send(Message::Text(json!({ "error": format!("{error:#}") }).to_string().into())).await;
+                let _ = ws_send(&mut ws, Message::Text(json!({ "error": format!("{error:#}") }).to_string().into())).await;
+                ws_close(&mut ws).await;
                 return;
             }
         };
@@ -457,7 +1325,14 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
 
     if request["list"].is_object() || request.get("list").is_some_and(Value::is_boolean) {
         let sessions = shell::list_sessions();
-        let _ = ws.send(Message::Text(json!({ "ok": true, "sessions": sessions }).to_string().into())).await;
+        let revision = mux_revision();
+        let _ = ws
+            .send(Message::Text(
+                json!({ "ok": true, "sessions": sessions, "revision": revision })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
         return;
     }
 
@@ -510,6 +1385,10 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
 /// Fire-and-forget kill of a persistent mux session (local or on `machine`).
 pub fn kill_mux_session_async(machine: Option<String>, session_id: String) {
     crate::agl_bridge::runtime().spawn(async move {
+        if machine.is_none() && cfg!(unix) {
+            let _ = kill_mux_session_remote(&session_id).await;
+            return;
+        }
         let Ok(mut ws) = crate::agl_bridge::open(machine.as_deref(), SERVICE).await else {
             return;
         };
@@ -560,6 +1439,145 @@ pub fn read_mux_output(id: &str, max_lines: usize, raw: bool) -> Result<(String,
 
 pub fn set_mux_status(params: &Value) -> Result<MuxMeta> {
     shell::set_session_status(params)
+}
+
+async fn watch_local_sessions(since: u64, timeout_ms: u64) -> (u64, bool, Option<Vec<MuxMeta>>) {
+    let mut rx = subscribe_mux_revision();
+    let mut rev = *rx.borrow_and_update();
+    if since != 0 && rev == since {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms),
+            rx.changed(),
+        )
+        .await;
+        rev = *rx.borrow_and_update();
+        if rev != since {
+            // Coalesce bursty terminal OSC/title updates.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            rev = *rx.borrow_and_update();
+        }
+    }
+    let changed = since == 0 || rev != since;
+    let sessions = changed.then(shell::list_sessions);
+    (rev, changed, sessions)
+}
+
+/// Event-driven watch for persistent mux session changes that works both in-process
+/// and across the standalone persistent `codey pty-daemon`.
+pub async fn watch_mux_sessions_remote(
+    since: u64,
+    timeout_ms: u64,
+) -> (u64, bool, Option<Vec<MuxMeta>>) {
+    if !use_standalone_daemon() {
+        return watch_local_sessions(since, timeout_ms).await;
+    }
+    let Some(url) = existing_daemon_url().await else {
+        if since != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms.min(2_000))).await;
+            return (0, false, None);
+        }
+        return (0, true, Some(Vec::new()));
+    };
+    let rpc_timeout = std::time::Duration::from_millis(timeout_ms.saturating_add(3_000));
+    match rpc_call_timeout(
+        &url,
+        json!({ "watch": { "since": since, "timeout_ms": timeout_ms } }),
+        rpc_timeout,
+    )
+    .await
+    {
+        Ok(reply) => {
+            let rev = reply["revision"].as_u64().unwrap_or(since);
+            let changed = reply["changed"].as_bool().unwrap_or(true);
+            let sessions = if changed {
+                serde_json::from_value(reply["sessions"].clone()).ok()
+            } else {
+                None
+            };
+            (rev, changed, sessions)
+        }
+        Err(_) => {
+            let sessions = list_mux_sessions_remote().await;
+            (0, true, Some(sessions))
+        }
+    }
+}
+
+/// Async headless accessors that transparently target the standalone persistent
+/// `codey pty-daemon` when active (falling back to in-process sessions on
+/// Windows or in tests). Never eagerly spawns `pty-daemon` when no sessions exist.
+pub async fn list_mux_sessions_remote() -> Vec<MuxMeta> {
+    list_mux_sessions_with_revision_remote().await.0
+}
+
+pub async fn list_mux_sessions_with_revision_remote() -> (Vec<MuxMeta>, u64) {
+    if !use_standalone_daemon() {
+        return (shell::list_sessions(), mux_revision());
+    }
+    let Some(url) = existing_daemon_url().await else {
+        return (Vec::new(), 0);
+    };
+    let Ok(reply) = rpc_call(&url, json!({ "list": {} })).await else {
+        return (Vec::new(), 0);
+    };
+    let sessions = serde_json::from_value(reply["sessions"].clone()).unwrap_or_default();
+    let revision = reply["revision"].as_u64().unwrap_or(0);
+    (sessions, revision)
+}
+
+pub async fn kill_mux_session_remote(id: &str) -> bool {
+    if !use_standalone_daemon() {
+        return shell::kill_session(id);
+    }
+    let Some(url) = existing_daemon_url().await else {
+        return false;
+    };
+    rpc_call(&url, json!({ "kill": { "id": id } }))
+        .await
+        .ok()
+        .and_then(|v| v["killed"].as_bool())
+        .unwrap_or(false)
+}
+
+pub async fn send_mux_input_remote(id: &str, text: &str, enter: bool) -> Result<()> {
+    if !use_standalone_daemon() {
+        return shell::send_to_session(id, text, enter);
+    }
+    let url = existing_daemon_url()
+        .await
+        .with_context(|| format!("terminal session not found: {id}"))?;
+    rpc_call(&url, json!({ "send": { "id": id, "text": text, "enter": enter } })).await?;
+    Ok(())
+}
+
+pub async fn read_mux_output_remote(id: &str, max_lines: usize, raw: bool) -> Result<(String, MuxMeta)> {
+    if !use_standalone_daemon() {
+        return shell::read_session(id, max_lines, raw);
+    }
+    let url = existing_daemon_url()
+        .await
+        .with_context(|| format!("terminal session not found: {id}"))?;
+    let reply = rpc_call(
+        &url,
+        json!({ "read": { "id": id, "lines": max_lines, "raw": raw } }),
+    )
+    .await?;
+    let text = reply["text"].as_str().unwrap_or_default().to_string();
+    let meta: MuxMeta = serde_json::from_value(reply["meta"].clone())
+        .context("missing session metadata in pty-daemon reply")?;
+    Ok((text, meta))
+}
+
+pub async fn set_mux_status_remote(params: &Value) -> Result<MuxMeta> {
+    if !use_standalone_daemon() {
+        return shell::set_session_status(params);
+    }
+    let url = existing_daemon_url()
+        .await
+        .context("terminal daemon is not running")?;
+    let reply = rpc_call(&url, json!({ "set_status": params })).await?;
+    serde_json::from_value(reply["meta"].clone())
+        .context("missing session metadata in pty-daemon reply")
 }
 
 /// Expand leading `~` or `~/` against this device's user home directory.
@@ -804,6 +1822,92 @@ mod shell {
         login
     }
 
+    #[cfg(target_os = "macos")]
+    fn pid_cwd_macos(pid: libc::pid_t) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut vpi = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        // SAFETY: `vpi` is a zeroed buffer matching `PROC_PIDVNODEPATHINFO`.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                vpi.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if ret != size {
+            return None;
+        }
+        // SAFETY: kernel succeeded and wrote a NUL-terminated path into `vip_path` (1024 bytes).
+        let vpi = unsafe { vpi.assume_init() };
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+            )
+        };
+        let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
+        let path = String::from_utf8_lossy(&raw_bytes[..end]).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pgrp_cwd_macos(pgrp: libc::pid_t) -> Option<String> {
+        if pgrp <= 0 {
+            return None;
+        }
+        if let Some(cwd) = pid_cwd_macos(pgrp) {
+            return Some(cwd);
+        }
+        let mut pids = [0 as libc::pid_t; 32];
+        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+        let ret = unsafe { libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast(), buf_bytes) };
+        if ret > 0 {
+            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+            for &pid in &pids[..count.min(pids.len())] {
+                if let Some(cwd) = pid_cwd_macos(pid) {
+                    return Some(cwd);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn child_cwd_macos(parent_pid: libc::pid_t) -> Option<String> {
+        if parent_pid <= 0 {
+            return None;
+        }
+        let mut pids = [0 as libc::pid_t; 32];
+        let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+        let ret = unsafe { libc::proc_listchildpids(parent_pid, pids.as_mut_ptr().cast(), buf_bytes) };
+        if ret > 0 {
+            let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+            for &pid in &pids[..count.min(pids.len())] {
+                if let Some(cwd) = pid_cwd_macos(pid) {
+                    return Some(cwd);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_cwd_linux(pid: libc::pid_t) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        let s = path.to_string_lossy().into_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
     struct UnixPty {
         child: Child,
         file: Option<File>,
@@ -817,6 +1921,44 @@ mod shell {
                 unsafe {
                     let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
                 }
+            }
+        }
+
+        fn live_cwd(&self) -> Option<String> {
+            let fg_pgrp = self.file.as_ref().and_then(|file| {
+                // SAFETY: `tcgetpgrp` on an open PTY master fd returns the foreground pgrp or -1.
+                let pgrp = unsafe { libc::tcgetpgrp(file.as_raw_fd()) };
+                (pgrp > 0).then_some(pgrp)
+            });
+            let child_pid = self.child.id() as libc::pid_t;
+
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(pgrp) = fg_pgrp
+                    && let Some(cwd) = pgrp_cwd_macos(pgrp)
+                {
+                    return Some(cwd);
+                }
+                if let Some(cwd) = child_cwd_macos(child_pid) {
+                    return Some(cwd);
+                }
+                pid_cwd_macos(child_pid)
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(pgrp) = fg_pgrp
+                    && let Some(cwd) = pid_cwd_linux(pgrp)
+                {
+                    return Some(cwd);
+                }
+                pid_cwd_linux(child_pid)
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (fg_pgrp, child_pid);
+                None
             }
         }
     }
@@ -909,11 +2051,12 @@ mod shell {
         let (pty, mut reader, mut writer) = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
-                let _ = sink.send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
+                let _ = ws_send(&mut sink, Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
+                ws_close(&mut sink).await;
                 return;
             }
         };
-        if sink.send(Message::Text(json!({ "ok": true }).to_string().into())).await.is_err() {
+        if !ws_send(&mut sink, Message::Text(json!({ "ok": true }).to_string().into())).await {
             tokio::task::spawn_blocking(move || drop(pty));
             return;
         }
@@ -952,13 +2095,13 @@ mod shell {
             tokio::select! {
                 chunk = out_rx.recv() => match chunk {
                     Some(bytes) => {
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        if !ws_send(&mut sink, Message::Binary(bytes.into())).await {
                             break;
                         }
                     }
                     None => {
-                        let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
-                        let _ = sink.close().await;
+                        let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
+                        ws_close(&mut sink).await;
                         break;
                     }
                 },
@@ -973,6 +2116,11 @@ mod shell {
                         let resize = &request["resize"];
                         if resize.is_object() {
                             pty.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if !ws_send(&mut sink, Message::Pong(data)).await {
+                            break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -994,7 +2142,7 @@ mod shell {
     }
 
     struct MuxState {
-        scrollback: VecDeque<u8>,
+        scrollback: MuxScrollback,
         meta: MuxMeta,
         pinned_agent: bool,
         pinned_status: bool,
@@ -1045,12 +2193,12 @@ mod shell {
                 created_at: now,
                 last_output_at: now,
             };
-            let (events, _) = tokio::sync::broadcast::channel(256);
+            let (events, _) = tokio::sync::broadcast::channel(2048);
             let session = Arc::new(Self {
                 pty: Mutex::new(Some(pty)),
                 in_tx,
                 state: Mutex::new(MuxState {
-                    scrollback: VecDeque::with_capacity(64 * 1024),
+                    scrollback: MuxScrollback::new(size),
                     meta,
                     pinned_agent: false,
                     pinned_status: false,
@@ -1058,51 +2206,54 @@ mod shell {
                 events,
             });
 
-            // Background idle-state watcher: runs inside headless `codey serve`
+            // Background idle-state & live-cwd watcher: runs inside headless `codey serve` / `pty-daemon`
             // (including on VPS with zero clients attached) so `working` panes
-            // automatically transition to `waiting` (blocked) or `done` once output settles.
+            // automatically transition to `waiting` (blocked) or `done` once output settles,
+            // and `meta.cwd` tracks `cd` even when the shell does not emit OSC 7.
             let weak_idle = Arc::downgrade(&session);
             crate::agl_bridge::runtime().spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     let Some(sess) = weak_idle.upgrade() else { break };
+                    let probed_cwd = sess.probe_live_cwd();
                     let meta_changed = {
                         let mut state = sess.state.lock().unwrap();
                         if state.meta.exited {
                             break;
+                        }
+                        let mut changed = false;
+                        if let Some(cwd) = probed_cwd
+                            && state.meta.cwd.as_deref() != Some(cwd.as_str())
+                        {
+                            state.meta.cwd = Some(cwd);
+                            changed = true;
                         }
                         let quiet_secs = now_epoch_secs().saturating_sub(state.meta.last_output_at);
                         if !state.pinned_status
                             && state.meta.status_kind.as_deref() == Some("working")
                             && quiet_secs >= 3
                         {
-                            let tail_len = state.scrollback.len().min(4096);
-                            let tail_bytes: Vec<u8> = state
-                                .scrollback
-                                .iter()
-                                .skip(state.scrollback.len() - tail_len)
-                                .copied()
-                                .collect();
+                            let tail_bytes = state.scrollback.tail_bytes(4096);
                             let tail = strip_ansi(&tail_bytes);
                             if looks_like_approval_prompt(&tail) {
                                 state.meta.status_kind = Some("waiting".into());
                                 state.meta.status = Some("Needs approval".into());
-                                Some(state.meta.clone())
+                                changed = true;
                             } else if state.meta.agent.is_some() || looks_like_done_cue(&tail) {
                                 state.meta.status_kind = Some("done".into());
                                 state.meta.status = Some("Done".into());
-                                Some(state.meta.clone())
+                                changed = true;
                             } else {
                                 state.meta.status_kind = None;
                                 state.meta.status = None;
-                                Some(state.meta.clone())
+                                changed = true;
                             }
-                        } else {
-                            None
                         }
+                        changed.then(|| state.meta.clone())
                     };
                     if let Some(meta) = meta_changed {
                         let _ = sess.events.send(MuxEvent::Meta(meta));
+                        bump_mux_revision();
                     }
                 }
             });
@@ -1111,36 +2262,64 @@ mod shell {
             // completely independent of attached UI clients.
             let weak = Arc::downgrade(&session);
             std::thread::spawn(move || {
-                let mut buffer = [0u8; 16 * 1024];
+                let mut buffer = [0u8; 32 * 1024];
+                let mut last_heuristic_scan =
+                    std::time::Instant::now() - std::time::Duration::from_millis(250);
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(n) => {
                             let Some(sess) = weak.upgrade() else { break };
                             let chunk = buffer[..n].to_vec();
-                            let osc_title = extract_osc_title(&chunk);
-                            let osc_note = extract_osc_notification(&chunk);
-                            let clean_chunk = strip_ansi(&chunk);
-                            let detected_from_chunk = detect_agent_from_text(&clean_chunk);
-                            let working_cue = looks_like_working_chunk(&clean_chunk);
-                            let approval_cue = looks_like_approval_prompt(&clean_chunk);
-                            let done_cue = looks_like_done_cue(&clean_chunk);
-                            let mut meta_changed = None;
+                            let has_osc = chunk.windows(2).any(|w| w == b"\x1b]");
+                            let osc_title = if has_osc { extract_osc_title(&chunk) } else { None };
+                            let osc_cwd = if has_osc { extract_osc_cwd(&chunk) } else { None };
+                            let osc_note = if has_osc { extract_osc_notification(&chunk) } else { None };
+
+                            // Throttle ANSI-stripping + heuristic agent/status scans to <= 4Hz
+                            // so rapid command output / agent streaming never burns CPU in the
+                            // PTY reader thread.
+                            let run_heuristics = last_heuristic_scan.elapsed()
+                                >= std::time::Duration::from_millis(250);
+                            let probed_cwd = if osc_cwd.is_none() && run_heuristics {
+                                sess.probe_live_cwd()
+                            } else {
+                                None
+                            };
+                            let (detected_from_chunk, working_cue, approval_cue, done_cue, clean_len) =
+                                if run_heuristics {
+                                    last_heuristic_scan = std::time::Instant::now();
+                                    let tail_slice = if chunk.len() > 2048 {
+                                        &chunk[chunk.len() - 2048..]
+                                    } else {
+                                        &chunk[..]
+                                    };
+                                    let clean_chunk = strip_ansi(tail_slice);
+                                    let len = clean_chunk.trim().len();
+                                    (
+                                        detect_agent_from_text(&clean_chunk),
+                                        looks_like_working_chunk(&clean_chunk),
+                                        looks_like_approval_prompt(&clean_chunk),
+                                        looks_like_done_cue(&clean_chunk),
+                                        len,
+                                    )
+                                } else {
+                                    (None, false, false, false, 0)
+                                };
+
+                            let mut meta_changed = false;
                             {
                                 let mut state = sess.state.lock().unwrap();
                                 state.meta.last_output_at = now_epoch_secs();
-                                let overflow = state
-                                    .scrollback
-                                    .len()
-                                    .saturating_add(chunk.len())
-                                    .saturating_sub(MUX_SCROLLBACK_BYTES);
-                                if overflow > 0 {
-                                    let drain = overflow.min(state.scrollback.len());
-                                    state.scrollback.drain(..drain);
-                                }
-                                state.scrollback.extend(&chunk);
+                                state.scrollback.push(&chunk, MUX_SCROLLBACK_BYTES);
 
                                 let mut changed = false;
+                                if let Some(cwd) = osc_cwd.or(probed_cwd)
+                                    && state.meta.cwd.as_deref() != Some(cwd.as_str())
+                                {
+                                    state.meta.cwd = Some(cwd);
+                                    changed = true;
+                                }
                                 if let Some(title) = osc_title {
                                     if state.meta.title.as_deref() != Some(title.as_str()) {
                                         state.meta.title = Some(title.clone());
@@ -1160,7 +2339,7 @@ mod shell {
                                         changed = true;
                                     }
                                 // Zero-config automatic agent status engine (OSC notifications + output cues)
-                                if !state.pinned_status {
+                                if !state.pinned_status && (osc_note.is_some() || run_heuristics) {
                                     let next_status: Option<(&str, Option<String>)> = if let Some(note) = osc_note {
                                         let (kind, label) = classify_osc_notification(&note);
                                         Some((kind, Some(label)))
@@ -1169,7 +2348,7 @@ mod shell {
                                     } else if done_cue {
                                         Some(("done", Some("Done".into())))
                                     } else if working_cue
-                                        || (state.meta.agent.is_some() && clean_chunk.trim().len() >= 24)
+                                        || (state.meta.agent.is_some() && clean_len >= 24)
                                     {
                                         Some(("working", None))
                                     } else {
@@ -1184,13 +2363,15 @@ mod shell {
                                             changed = true;
                                         }
                                 }
+                                // Broadcast while holding `state` so `snapshot_and_subscribe`
+                                // never duplicates or drops bytes around attach boundaries.
+                                let _ = sess.events.send(MuxEvent::Output(chunk));
                                 if changed {
-                                    meta_changed = Some(state.meta.clone());
+                                    let _ = sess.events.send(MuxEvent::Meta(state.meta.clone()));
+                                    meta_changed = true;
                                 }
                             }
-                            let _ = sess.events.send(MuxEvent::Output(chunk));
-                            if let Some(meta) = meta_changed {
-                                let _ = sess.events.send(MuxEvent::Meta(meta));
+                            if meta_changed {
                                 bump_mux_revision();
                             }
                         }
@@ -1238,20 +2419,59 @@ mod shell {
             }
         }
 
+        fn probe_live_cwd(&self) -> Option<String> {
+            self.pty
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(UnixPty::live_cwd)
+        }
+
         fn resize(&self, size: (u16, u16)) {
+            {
+                let mut state = self.state.lock().unwrap();
+                state.scrollback.record_resize(size);
+            }
             if let Some(pty) = self.pty.lock().unwrap().as_ref() {
                 pty.resize(size);
             }
         }
 
+        fn snapshot_and_subscribe(
+            &self,
+        ) -> (tokio::sync::broadcast::Receiver<MuxEvent>, ReplaySnapshot, MuxMeta) {
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited
+                && let Some(cwd) = probed_cwd
+            {
+                state.meta.cwd = Some(cwd);
+            }
+            let rx = self.events.subscribe();
+            let replay = state.scrollback.snapshot();
+            (rx, replay, state.meta.clone())
+        }
+
         fn snapshot(&self) -> (Vec<u8>, MuxMeta) {
-            let state = self.state.lock().unwrap();
-            let buf: Vec<u8> = state.scrollback.iter().copied().collect();
-            (buf, state.meta.clone())
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited
+                && let Some(cwd) = probed_cwd
+            {
+                state.meta.cwd = Some(cwd);
+            }
+            (state.scrollback.snapshot().bytes, state.meta.clone())
         }
 
         fn meta(&self) -> MuxMeta {
-            self.state.lock().unwrap().meta.clone()
+            let probed_cwd = self.probe_live_cwd();
+            let mut state = self.state.lock().unwrap();
+            if !state.meta.exited
+                && let Some(cwd) = probed_cwd
+            {
+                state.meta.cwd = Some(cwd);
+            }
+            state.meta.clone()
         }
 
         fn terminate(&self) {
@@ -1334,6 +2554,7 @@ mod shell {
                 return;
             }
         };
+        let explicit_size = req.get("cols").is_some() && req.get("rows").is_some();
         let size = (cells(&req["cols"], 80), cells(&req["rows"], 24));
         let restart = req["restart"].as_bool().unwrap_or(false);
         let command = req["command"].as_str().map(ToOwned::to_owned);
@@ -1341,54 +2562,96 @@ mod shell {
         let (session, reattached) = match get_or_create_session(&id, cwd, size, restart, command) {
             Ok(res) => res,
             Err(err) => {
-                let _ = sink
-                    .send(Message::Text(json!({ "error": format!("{err:#}") }).to_string().into()))
-                    .await;
+                let _ = ws_send(
+                    &mut sink,
+                    Message::Text(json!({ "error": format!("{err:#}") }).to_string().into()),
+                )
+                .await;
                 return;
             }
         };
 
-        // Subscribe BEFORE taking scrollback snapshot so no live bytes are lost.
-        let mut rx = session.events.subscribe();
-        let (replay, meta) = session.snapshot();
+        // Subscribe atomically with the scrollback snapshot so no live bytes are lost or duplicated.
+        let (mut rx, replay, meta) = session.snapshot_and_subscribe();
         let exited = meta.exited;
+        let replay_resizes: Vec<[usize; 3]> = replay
+            .resizes
+            .iter()
+            .map(|&(offset, c, r)| [offset, c as usize, r as usize])
+            .collect();
         let ok = json!({
             "ok": true,
             "reattached": reattached,
             "exited": exited,
             "meta": meta,
+            "cols": replay.current_size.0,
+            "rows": replay.current_size.1,
+            "replay_bytes": replay.bytes.len(),
+            "replay_cols": replay.initial_size.0,
+            "replay_rows": replay.initial_size.1,
+            "replay_resizes": replay_resizes,
         });
-        if sink.send(Message::Text(ok.to_string().into())).await.is_err() {
+        if !ws_send(&mut sink, Message::Text(ok.to_string().into())).await {
             return;
         }
-        if !replay.is_empty() && sink.send(Message::Binary(replay.into())).await.is_err() {
+        if !replay.bytes.is_empty() && !ws_send(&mut sink, Message::Binary(replay.bytes.into())).await {
             return;
         }
         if exited {
-            let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
+            let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
             return;
         }
-        if reattached {
+        if reattached && explicit_size {
             session.resize(size);
         }
 
+        let mut out_batch: Vec<u8> = Vec::with_capacity(64 * 1024);
         loop {
             tokio::select! {
                 event = rx.recv() => match event {
                     Ok(MuxEvent::Output(bytes)) => {
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        out_batch.clear();
+                        out_batch.extend_from_slice(&bytes);
+                        let mut pending_meta: Option<MuxMeta> = None;
+                        let mut saw_exit = false;
+                        // Coalesce immediately-available output chunks into a single WS binary
+                        // frame to cut framing overhead during heavy agent/command output.
+                        while out_batch.len() < 64 * 1024 {
+                            match rx.try_recv() {
+                                Ok(MuxEvent::Output(more)) => out_batch.extend_from_slice(&more),
+                                Ok(MuxEvent::Meta(meta)) => pending_meta = Some(meta),
+                                Ok(MuxEvent::Exit) => {
+                                    saw_exit = true;
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        if !ws_send(&mut sink, Message::Binary(out_batch.clone().into())).await {
+                            break;
+                        }
+                        if let Some(meta) = pending_meta {
+                            let msg = json!({ "meta": meta }).to_string();
+                            if !ws_send(&mut sink, Message::Text(msg.into())).await {
+                                break;
+                            }
+                        }
+                        if saw_exit {
+                            let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
+                            ws_close(&mut sink).await;
                             break;
                         }
                     }
                     Ok(MuxEvent::Meta(meta)) => {
                         let msg = json!({ "meta": meta }).to_string();
-                        if sink.send(Message::Text(msg.into())).await.is_err() {
+                        if !ws_send(&mut sink, Message::Text(msg.into())).await {
                             break;
                         }
                     }
                     Ok(MuxEvent::Exit) => {
-                        let _ = sink.send(Message::Text(json!({ "exit": true }).to_string().into())).await;
-                        let _ = sink.close().await;
+                        let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
+                        ws_close(&mut sink).await;
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1406,6 +2669,11 @@ mod shell {
                         let resize = &request["resize"];
                         if resize.is_object() {
                             session.resize((cells(&resize["cols"], 80), cells(&resize["rows"], 24)));
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if !ws_send(&mut sink, Message::Pong(data)).await {
+                            break;
                         }
                     }
                     // Detach cleanly: the background MuxSession stays alive!
@@ -1578,6 +2846,189 @@ mod tests {
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), all).await.expect("shell survived SIGCHLD flood");
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_attach_replies_pong_to_ping() {
+        let session_id = format!("test-ping-{}", uuid::Uuid::new_v4());
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach = json!({
+            "attach": {
+                "id": session_id,
+                "cols": 80,
+                "rows": 24,
+            }
+        });
+        ws.send(Message::Text(attach.to_string().into())).await.unwrap();
+
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""ok":true"#));
+            let payload = b"ka-ping".to_vec();
+            ws.send(Message::Ping(payload.clone().into())).await.unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Pong(got))) => {
+                        assert_eq!(got.as_ref(), payload.as_slice());
+                        break;
+                    }
+                    Some(Ok(Message::Binary(_))) | Some(Ok(Message::Text(_))) => continue,
+                    other => panic!("expected Pong before stream ended, got {other:?}"),
+                }
+            }
+            let _ = ws.close(None).await;
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), flow).await;
+        kill_mux_session(&session_id);
+        res.expect("mux attach replies to Ping with Pong");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_reattach_reports_replay_dimensions_and_resize_checkpoints() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let session_id = format!("test-replay-dim-{}", uuid::Uuid::new_v4().simple());
+        let url = server_url().await.unwrap();
+
+        let (mut ws1, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach1 = json!({
+            "attach": {
+                "id": session_id,
+                "cwd": dir,
+                "cols": 129,
+                "rows": 45
+            }
+        });
+        ws1.send(Message::Text(attach1.to_string().into())).await.unwrap();
+
+        let flow = async {
+            assert!(read_until(&mut ws1, r#""ok":true"#).await.contains(r#""ok":true"#));
+            ws1.send(Message::Binary(b"echo STEP_ONE_$((20+22))\r".to_vec().into())).await.unwrap();
+            read_until(&mut ws1, "STEP_ONE_42").await;
+
+            ws1.send(Message::Text(json!({ "resize": { "cols": 81, "rows": 27 } }).to_string().into())).await.unwrap();
+            ws1.send(Message::Binary(b"stty size; echo STEP_TWO_$((10+11))\r".to_vec().into())).await.unwrap();
+            let out2 = read_until(&mut ws1, "STEP_TWO_21").await;
+            assert!(out2.contains("27 81"), "expected resized stty size in output: {out2}");
+            let _ = ws1.close(None).await;
+
+            // Reattach with a new client and verify the daemon sends exact replay dimension metadata.
+            let (mut ws2, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+            let attach2 = json!({
+                "attach": {
+                    "id": session_id,
+                    "cwd": dir,
+                    "cols": 81,
+                    "rows": 27
+                }
+            });
+            ws2.send(Message::Text(attach2.to_string().into())).await.unwrap();
+
+            let reply_text = match ws2.next().await {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                other => panic!("expected attach ok reply, got {other:?}"),
+            };
+            let reply: Value = serde_json::from_str(&reply_text).unwrap();
+            assert_eq!(reply["ok"].as_bool(), Some(true));
+            assert_eq!(reply["reattached"].as_bool(), Some(true));
+            assert_eq!(reply["replay_cols"].as_u64(), Some(129));
+            assert_eq!(reply["replay_rows"].as_u64(), Some(45));
+            assert_eq!(reply["cols"].as_u64(), Some(81));
+            assert_eq!(reply["rows"].as_u64(), Some(27));
+            let replay_bytes = reply["replay_bytes"].as_u64().unwrap_or(0) as usize;
+            assert!(replay_bytes > 0, "expected non-empty replay_bytes: {reply}");
+            let resizes = reply["replay_resizes"].as_array().expect("replay_resizes array");
+            assert!(
+                resizes.iter().any(|r| {
+                    r.as_array().is_some_and(|a| {
+                        a.len() == 3
+                            && a[0].as_u64().is_some_and(|off| (off as usize) > 0 && (off as usize) < replay_bytes)
+                            && a[1].as_u64() == Some(81)
+                            && a[2].as_u64() == Some(27)
+                    })
+                }),
+                "expected (offset, 81, 27) checkpoint in replay_resizes: {reply}"
+            );
+
+            let replay_frame = match ws2.next().await {
+                Some(Ok(Message::Binary(b))) => b,
+                other => panic!("expected replay binary frame, got {other:?}"),
+            };
+            assert_eq!(replay_frame.len(), replay_bytes);
+            let _ = ws2.close(None).await;
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(20), flow).await;
+        kill_mux_session(&session_id);
+        res.expect("mux reattach reports replay dimensions in time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mux_session_tracks_live_cwd_after_cd() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("codey-pty-cwd-{}", uuid::Uuid::new_v4()));
+        let sub = base.join("sub dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let session_id = format!("test-cwd-{}", uuid::Uuid::new_v4());
+
+        let url = server_url().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+        let attach = json!({
+            "attach": {
+                "id": session_id,
+                "cwd": base,
+                "cols": 100,
+                "rows": 30
+            }
+        });
+        ws.send(Message::Text(attach.to_string().into())).await.unwrap();
+
+        let expected = sub.to_string_lossy().into_owned();
+        let flow = async {
+            assert!(read_until(&mut ws, r#""ok":true"#).await.contains(r#""ok":true"#));
+            let cmd = format!("cd '{}' && echo CWD_READY_$((40+2))\r", sub.display());
+            ws.send(Message::Binary(cmd.into_bytes().into())).await.unwrap();
+            read_until(&mut ws, "CWD_READY_42").await;
+
+            // Wait briefly for live cwd probe / OSC 7 update to reflect in mux metadata.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut latest_cwd = None;
+            while std::time::Instant::now() < deadline {
+                let sessions = list_mux_sessions();
+                if let Some(meta) = sessions.into_iter().find(|m| m.id == session_id) {
+                    latest_cwd = meta.cwd.clone();
+                    if latest_cwd.as_deref() == Some(expected.as_str()) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(latest_cwd.as_deref(), Some(expected.as_str()));
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(20), flow).await;
+        kill_mux_session(&session_id);
+        let _ = std::fs::remove_dir_all(&base);
+        res.expect("mux session tracks live cwd in time");
+    }
+
+    #[test]
+    fn extracts_osc7_cwd_with_percent_encoding() {
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file://mini.local/Users/dev/code/my%20app/\x07").as_deref(),
+            Some("/Users/dev/code/my app")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file:///tmp/demo\x1b\\").as_deref(),
+            Some("/tmp/demo")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]7;file://host/\x07").as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            extract_osc_cwd(b"\x1b]0;title\x07\x1b]7;file://h/a\x07\x1b]7;file://h/b\x07").as_deref(),
+            Some("/b")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1645,5 +3096,106 @@ mod resolve_tests {
         state.bump_mux_revision();
         assert_eq!(state.mux_revision(), 3);
         assert_eq!(*rx.borrow(), 3);
+    }
+
+    #[test]
+    fn evicted_dec_modes_preserves_tui_mouse_and_alt_screen_across_scrollback_overflow() {
+        let mut scrollback = VecDeque::new();
+        let mut evicted = EvictedDecModes::default();
+
+        // Within capacity: no bytes evicted, so replay needs no synthetic prefix.
+        push_mux_scrollback(
+            &mut scrollback,
+            &mut evicted,
+            b"\x1b[?1049h\x1b[?1000;1002;1006h\x1b[?2004hhello",
+            128,
+        );
+        assert!(evicted.prefix_bytes().is_empty());
+
+        // Overflow past capacity: startup DECSET sequences are evicted and tracked.
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'x'; 128], 128);
+        assert_eq!(
+            evicted.prefix_bytes(),
+            b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h"
+        );
+
+        // Disabling alternate scroll (?1007l) is also preserved when evicted.
+        push_mux_scrollback(&mut scrollback, &mut evicted, b"\x1b[?1007l", 128);
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'y'; 128], 128);
+        assert_eq!(
+            evicted.prefix_bytes(),
+            b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?1007l\x1b[?2004h"
+        );
+
+        // Clean exit (DECRST) or full reset (RIS) clears evicted modes back to defaults.
+        push_mux_scrollback(
+            &mut scrollback,
+            &mut evicted,
+            b"\x1b[?1006l\x1b[?1002l\x1b[?1049l\x1b[?2004l\x1b[?1007h",
+            128,
+        );
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'z'; 128], 128);
+        assert!(evicted.prefix_bytes().is_empty());
+
+        // RIS (\x1bc) resets all active modes at once.
+        push_mux_scrollback(&mut scrollback, &mut evicted, b"\x1b[?1049h\x1b[?1000h\x1bc", 8);
+        push_mux_scrollback(&mut scrollback, &mut evicted, &[b'a'; 8], 8);
+        assert!(evicted.prefix_bytes().is_empty());
+    }
+
+    #[test]
+    fn mux_scrollback_tracks_resize_timeline_across_eviction_and_dec_prefix() {
+        let mut sb = MuxScrollback::new((129, 45));
+        // Resizes before any bytes simply update start_size without emitting checkpoints.
+        sb.record_resize((120, 40));
+        assert_eq!(sb.snapshot().initial_size, (120, 40));
+        assert!(sb.snapshot().resizes.is_empty());
+
+        sb.push(b"\x1b[?1049hhello", 32);
+        // Consecutive resizes with no bytes between coalesce to the latest size.
+        sb.record_resize((100, 30));
+        sb.record_resize((81, 27));
+        sb.push(b"world", 32);
+
+        let snap = sb.snapshot();
+        assert_eq!(snap.initial_size, (120, 40));
+        assert_eq!(snap.current_size, (81, 27));
+        assert_eq!(snap.resizes, vec![(b"\x1b[?1049hhello".len(), 81, 27)]);
+
+        // Evict the leading DECSET + "hello", keeping only post-resize bytes + a second resize.
+        sb.push(&[b'x'; 27], 32);
+        let snap2 = sb.snapshot();
+        // `\x1b[?1049h` (8 bytes) was evicted -> prefix is `\x1b[?1049h` (8 bytes).
+        assert!(snap2.bytes.starts_with(b"\x1b[?1049h"));
+        // Checkpoint at offset 13 is now at start_offset (13): start_size advanced to (81, 27) and resizes is empty.
+        assert_eq!(snap2.initial_size, (81, 27));
+        assert_eq!(snap2.current_size, (81, 27));
+        assert!(snap2.resizes.is_empty());
+
+        // A resize after eviction shifts its reported offset by the evicted DEC prefix length.
+        sb.record_resize((90, 30));
+        sb.push(b"ok", 32);
+        let snap3 = sb.snapshot();
+        let prefix_len = b"\x1b[?1049h".len();
+        assert_eq!(snap3.initial_size, (81, 27));
+        assert_eq!(snap3.current_size, (90, 30));
+        assert_eq!(snap3.resizes, vec![(prefix_len + 30, 90, 30)]);
+    }
+
+    #[test]
+    fn daemon_info_serialization_preserves_protocol_and_endpoint() {
+        let info = DaemonInfo {
+            pid: std::process::id(),
+            port: 41234,
+            token: "secret-token".into(),
+            protocol: DAEMON_PROTOCOL,
+            version: "0.1.30".into(),
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        let parsed: DaemonInfo = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.pid, info.pid);
+        assert_eq!(parsed.port, 41234);
+        assert_eq!(parsed.token, "secret-token");
+        assert_eq!(parsed.protocol, DAEMON_PROTOCOL);
     }
 }

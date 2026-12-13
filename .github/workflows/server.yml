@@ -100,11 +100,12 @@ jobs:
           path: packages
       - name: Sign the standalone Codey identity
         env:
-          CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
-          CERTIFICATE_PASSWORD: ${{ secrets.THINKANY_CERTIFICATE_PASSWORD }}
-          NOTARY_KEY: ${{ secrets.THINKANY_API_KEY }}
-          NOTARY_KEY_ID: ${{ secrets.THINKANY_API_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
+          CERTIFICATE: ${{ secrets.CODEY_APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.CODEY_APPLE_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.CODEY_APPLE_API_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.CODEY_APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.CODEY_APPLE_API_ISSUER }}
+          SIGNING_IDENTITY: ${{ secrets.CODEY_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           archive=(packages/*.tar.gz)
@@ -123,7 +124,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           tar -xzf "${archive[0]}" -C "$work" codey
           codesign --force --options runtime --timestamp --identifier ai.codey.server \
-            --keychain "$keychain" --sign 'Developer ID Application: ThinkAny, LLC (8PL52G56V9)' "$work/codey"
+            --keychain "$keychain" --sign "$SIGNING_IDENTITY" "$work/codey"
           codesign --verify --strict "$work/codey"
           ditto -c -k --keepParent "$work/codey" "$work/server.zip"
           xcrun notarytool submit "$work/server.zip" --wait --output-format json \
@@ -169,14 +170,15 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CODEY_CDN: ${{ secrets.CODEY_CDN }}
           VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
           BUCKET=codey-desktop
-          CDN=https://cdn.codeany.ai
-          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
-            echo "::warning::No Cloudflare secrets: the packages are on the GitHub Release only"
+          CDN="${CODEY_CDN%/}"
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" || -z "$CDN" ]]; then
+            echo "::warning::No CDN/Cloudflare secrets: the packages are on the GitHub Release only"
             exit 0
           fi
           wrangler=(npx --yes wrangler@4.154.0)

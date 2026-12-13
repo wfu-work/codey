@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub(in crate::agent_panel) fn has_mention_query(text: &str, cursor: usize) -> bool {
+    mention_query(text, cursor).is_some()
+}
+
 /// The mention being typed before the caret, with its range in UTF-8 bytes.
 pub(super) fn mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
     let prefix = text.get(..cursor)?;
@@ -261,7 +265,7 @@ pub(super) fn turn_bubbles(items: &[ChatItem]) -> Vec<String> {
                     chunk.push(text.as_str());
                 }
             }
-            ChatItem::Tool { .. } | ChatItem::Approval { .. } => {
+            ChatItem::Tool { .. } | ChatItem::Approval { .. } | ChatItem::Question { .. } => {
                 flush(&mut chunk, &mut bubbles);
             }
             _ => {}
@@ -452,7 +456,7 @@ pub(super) fn render_markdown_bubble(
     let theme = cx.theme();
     let wide = needs_wide_bubble(segment);
     let md = super::super::bind_markdown_links(
-        crate::style::markdown(id, super::super::normalize_message_bold(segment).into_owned(), cx).selectable(true),
+        crate::style::markdown(id, segment.to_string(), cx).selectable(true),
         panel,
         machine,
         workspace.map(Path::to_path_buf),
@@ -647,16 +651,34 @@ pub(super) fn markdown_preview_text(text: &str) -> String {
         return String::new();
     }
     let slice = preview_slice(trimmed);
-    let normalized = super::super::normalize_message_bold(slice);
-    let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
-        Ok(root) => {
-            let mut out = String::with_capacity(normalized.len());
-            collect(&root, &mut out);
-            out
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(slice)
+        {
+            return hit.clone();
         }
-        Err(_) => strip_unparsed_inline_markers(&normalized),
-    };
-    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+        let normalized = crate::style::normalize_markdown_bold(slice);
+        let plain = match to_mdast(&normalized, &ParseOptions::gfm()) {
+            Ok(root) => {
+                let mut out = String::with_capacity(normalized.len());
+                collect(&root, &mut out);
+                out
+            }
+            Err(_) => strip_unparsed_inline_markers(&normalized),
+        };
+        let result = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(slice.to_string(), result.clone());
+        }
+        result
+    }
 }
 
 /// One-line snippet of the latest visible message in a bot or group chat.

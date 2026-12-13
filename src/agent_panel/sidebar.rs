@@ -7,7 +7,7 @@ impl AgentPanel {
 
     pub(super) fn set_settled(&mut self, id: u64, settled: bool, cx: &mut Context<Self>) {
         if let Some(mut thread) = self.thread_mut(id) {
-            thread.settled = settled;
+            thread.mark_settled(settled, now_secs());
         }
         if settled {
             for set in &mut self.sm().store.tabs {
@@ -23,7 +23,40 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Context tokens of an idle Claude thread whose prompt cache has expired
+    /// and that should offer Compact-before-send, if idle compaction is on.
+    pub(super) fn resume_compaction_tokens(&self, thread: &Thread, running: bool) -> Option<u64> {
+        if running
+            || thread.is_bot_space()
+            || self.s().store.idle_compaction == crate::threads::IdleCompaction::Off
+            || !thread.supports_compaction()
+        {
+            return None;
+        }
+        thread.stale_large_context(now_secs())
+    }
+
     // ---- Settings -------------------------------------------------------------
+
+    pub fn auto_archive_days(&self) -> Option<u16> {
+        self.s().store.auto_archive_days
+    }
+
+    pub fn set_auto_archive_days(&mut self, days: Option<u16>, cx: &mut Context<Self>) {
+        self.sm().store.auto_archive_days = days;
+        self.s().store.save();
+        cx.notify();
+    }
+
+    pub fn idle_compaction(&self) -> crate::threads::IdleCompaction {
+        self.s().store.idle_compaction
+    }
+
+    pub fn set_idle_compaction(&mut self, mode: crate::threads::IdleCompaction, cx: &mut Context<Self>) {
+        self.sm().store.idle_compaction = mode;
+        self.s().store.save();
+        cx.notify();
+    }
 
     /// The interface language: `None` follows the system.
     pub fn language_preference(&self) -> Option<crate::i18n::Language> {
@@ -280,7 +313,14 @@ impl AgentPanel {
             .rposition(|item| matches!(item, ChatItem::TurnEnd { .. }) )
             .map_or(0, |ix| ix + 1);
         let recent = &thread.items[last_turn.min(thread.items.len())..];
-        if running && recent.iter().any(|item| matches!(item, ChatItem::Approval { decision: None, .. })) {
+        if running
+            && recent.iter().any(|item| {
+                matches!(
+                    item,
+                    ChatItem::Approval { decision: None, .. } | ChatItem::Question { resolved_by: None, .. }
+                )
+            })
+        {
             return ThreadStatus::NeedsYou;
         }
         if running {

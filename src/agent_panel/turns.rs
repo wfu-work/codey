@@ -95,7 +95,7 @@ impl Turn {
             let stays = Some(pos) == final_message
                 || matches!(
                     items[ix],
-                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. }
+                    ChatItem::Error(_) | ChatItem::Plan(_) | ChatItem::Handoff { .. } | ChatItem::Question { .. }
                 )
                 || matches!(items[ix], ChatItem::Approval { decision: None, .. })
                 || is_generated_image(&items[ix]);
@@ -254,10 +254,7 @@ pub(super) fn is_web_url(url: &str) -> bool {
 }
 
 pub(super) fn is_loopback_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url.trim()) else {
-        return false;
-    };
-    matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+    crate::browser_host::is_loopback_url(url)
 }
 
 pub(super) fn contains_file_path(list: &[PathBuf], candidate: &std::path::Path, remote: bool) -> bool {
@@ -1534,61 +1531,6 @@ pub(super) fn first_paragraph(text: &str) -> Option<String> {
         Some((cut, _)) => format!("{}…", &paragraph[..cut]),
         None => paragraph.to_string(),
     })
-}
-
-/// Let the Markdown parser close bold after a colon when Chinese prose
-/// or a number immediately follows. Only repair literal markers.
-pub(super) fn normalize_message_bold(text: &str) -> std::borrow::Cow<'_, str> {
-    use markdown::{ParseOptions, mdast::Node, to_mdast};
-    use std::sync::LazyLock;
-
-    static BOLD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\*\*[^\s*\\][^*\\\r\n]*[:：]\*\*([\p{Han}0-9])").unwrap()
-    });
-
-    pub(super) fn collect_insertions(node: &Node, text: &str, insertions: &mut Vec<usize>) {
-        if let Node::Text(node) = node {
-            let Some(position) = &node.position else {
-                return;
-            };
-            let start = position.start.offset;
-            let source = &text[start..position.end.offset];
-            for captures in BOLD.captures_iter(source) {
-                let opening = start + captures.get(0).unwrap().start();
-                let preceding = &text[..opening];
-                let backslashes = preceding.bytes().rev().take_while(|&byte| byte == b'\\').count();
-                if !preceding.ends_with('*') && backslashes % 2 == 0 {
-                    insertions.push(start + captures.get(1).unwrap().start());
-                }
-            }
-        } else if let Some(children) = node.children() {
-            for child in children {
-                collect_insertions(child, text, insertions);
-            }
-        }
-    }
-
-    if !BOLD.is_match(text) {
-        return text.into();
-    }
-    let Ok(root) = to_mdast(text, &ParseOptions::gfm()) else {
-        return text.into();
-    };
-    let mut insertions = Vec::new();
-    collect_insertions(&root, text, &mut insertions);
-    if insertions.is_empty() {
-        return text.into();
-    }
-
-    let mut normalized = String::with_capacity(text.len() + insertions.len());
-    let mut start = 0;
-    for end in insertions {
-        normalized.push_str(&text[start..end]);
-        normalized.push(' ');
-        start = end;
-    }
-    normalized.push_str(&text[start..]);
-    normalized.into()
 }
 
 /// In place of a thread's time while a background task of its agent runs

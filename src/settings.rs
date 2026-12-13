@@ -45,12 +45,11 @@ const NAV_WIDTH: f32 = 240.;
 const CONTENT_MAX_WIDTH: Pixels = px(840.);
 const CONTENT_PADDING: Pixels = px(36.);
 const CARD_PADDING: Rems = rems(1.);
-const REPO: &str = "https://github.com/thinkany-ai/codeany";
-/// About-section destinations, like Termany's.
+const REPO: &str = "https://github.com/wfu-work/codey";
+/// About-section links.
 const ABOUT_LINKS: &[(&str, &str)] = &[
-    ("Website", "https://codeany.ai?utm_source=codey_app&utm_medium=settings_about"),
     ("Source code", REPO),
-    ("Feedback", "https://github.com/thinkany-ai/codeany/issues"),
+    ("Feedback", "https://github.com/wfu-work/codey/issues"),
 ];
 const THEME_CARD_MIN_WIDTH: Pixels = px(188.);
 const CARD_BORDER: Pixels = px(2.);
@@ -70,7 +69,6 @@ enum Section {
     Workspaces,
     Shortcuts,
     About,
-    Products,
 }
 
 /// The tabs of Settings → Devices.
@@ -108,7 +106,7 @@ enum DeviceFilter {
 impl Section {
     /// The sidebar's groups: the app itself, then what spans devices.
     const GROUPS: [(Option<&'static str>, &'static [Section]); 2] = [
-        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About, Section::Products]),
+        (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About]),
         (
             Some("Multi-device sync"),
             &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks],
@@ -125,7 +123,6 @@ impl Section {
             Section::Workspaces => "Workspaces",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
-            Section::Products => "More from Us",
         }
     }
 
@@ -139,7 +136,6 @@ impl Section {
             Section::Workspaces => IconName::Layers,
             Section::Shortcuts => IconName::Keyboard,
             Section::About => IconName::Info,
-            Section::Products => IconName::LayoutGrid,
         }
     }
 }
@@ -186,7 +182,7 @@ enum AgentTest {
     Failed(String),
 }
 
-/// Whether devices can join through a codeany.ai account. Without it
+/// Whether devices can join through a Codey Server account. Without it
 /// devices connect with an authorization code only; a machine already
 /// signed in still shows the account and can sign out.
 const ACCOUNTS: bool = true;
@@ -229,6 +225,7 @@ struct AgentOperation {
     /// The command ended with an error (or its status is unknown).
     failed: bool,
     _exit: Option<Subscription>,
+    _open_url: Option<Subscription>,
 }
 
 /// Looking up the agents' newest published versions.
@@ -271,7 +268,6 @@ pub struct Settings {
     ssh_form: Option<ssh_pane::SshForm>,
     /// Why a server could not be removed.
     ssh_error: Option<String>,
-    ssh_shares: HashMap<String, ssh_pane::Share>,
     script_platform: crate::script_connect::Platform,
     script_copy: Option<script_pane::CopyState>,
     /// Enter in each input does what its button does.
@@ -331,9 +327,6 @@ pub struct Settings {
     /// The shortcut waiting for its new keystroke.
     recording: Option<&'static str>,
     _recorder: Option<Subscription>,
-    products: Vec<crate::products::Product>,
-    product_icons: HashMap<String, PathBuf>,
-    products_loaded: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -369,8 +362,6 @@ enum Link {
 impl Settings {
     pub fn new(agent_panel: &Entity<AgentPanel>, cx: &mut Context<Self>) -> Self {
         cx.observe(agent_panel, |_, _, cx| cx.notify()).detach();
-        let products = crate::products::load_cached_or_builtin();
-        let product_icons = crate::products::cached_icons(&products);
         Self {
             section: Section::Appearance,
             agent_panel: agent_panel.downgrade(),
@@ -391,7 +382,6 @@ impl Settings {
             auth_input: None,
             ssh_form: None,
             ssh_error: None,
-            ssh_shares: HashMap::new(),
             script_platform: crate::script_connect::Platform::Unix,
             script_copy: None,
             latest_server_version: None,
@@ -424,9 +414,6 @@ impl Settings {
             _update_activity_watch: None,
             recording: None,
             _recorder: None,
-            products,
-            product_icons,
-            products_loaded: false,
         }
     }
 
@@ -590,21 +577,6 @@ impl Settings {
         self.stop_recording(cx);
         if matches!(section, Section::Devices | Section::General) {
             self.watch_devices(cx);
-        }
-        if section == Section::Products && !self.products_loaded {
-            self.products_loaded = true;
-            cx.spawn(async move |this, cx| {
-                let handle = crate::agl_bridge::runtime().spawn(crate::products::refresh());
-                if let Ok((products, icons)) = handle.await {
-                    this.update(cx, |this, cx| {
-                        this.products = products;
-                        this.product_icons = icons;
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            })
-            .detach();
         }
         cx.notify();
     }
@@ -782,7 +754,7 @@ impl Render for Settings {
             self.site_url_input = Some(input);
         }
         if self.auth_input.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("codeany1.…"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("codey1.…"));
             let sub = on_enter(&input, window, cx, |this, _, cx| this.submit_connect(cx));
             self._input_subscriptions.push(sub);
             self.auth_input = Some(input);
@@ -796,7 +768,6 @@ impl Render for Settings {
             Section::Workspaces => self.render_workspaces(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
-            Section::Products => self.render_products(cx),
         };
         div()
             .size_full()
@@ -944,7 +915,7 @@ mod qr_tests {
     #[test]
     fn a_long_authorization_code_fits_a_qr_code() {
         // Several endpoints make the code long; it must still render.
-        let code = format!("codeany1.{}", "A".repeat(1500));
+        let code = format!("codey1.{}", "A".repeat(1500));
         assert!(super::qr_image(&code).is_some());
     }
 }

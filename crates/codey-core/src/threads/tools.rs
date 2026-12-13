@@ -42,7 +42,7 @@ pub fn looks_like_shell_command(text: &str) -> bool {
             | "ps" | "kill" | "lsof" | "curl" | "wget" | "ssh" | "scp" | "tar"
             | "zip" | "unzip" | "diff" | "patch" | "jq" | "sqlite3" | "xcrun"
             | "xcodebuild" | "swift" | "brew" | "docker" | "kubectl" | "gh"
-            | "codey" | "codeany"
+            | "codey"
     )
 }
 

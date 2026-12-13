@@ -675,7 +675,7 @@ pub(super) fn migrate_legacy_sessions_for_isolation(
         sessions.retain(|session| {
             let is_codey = session["name"]
                 .as_str()
-                .is_some_and(|name| name.starts_with("codey:") || name.starts_with("codeany:"));
+                .is_some_and(|name| name.starts_with("codey:"));
             if !is_codey {
                 return true;
             }

@@ -384,6 +384,17 @@ impl Engine {
             "threads.retry" => self.retry_pending_prompt(id, &text("turn_id")?, cx),
             "threads.stop" => self.stop(id, cx),
             "threads.answer" => self.answer(id, text("request_id")?, &text("decision")?, cx),
+            "threads.answer_question" => {
+                let answers = if params.get("answers").is_none_or(serde_json::Value::is_null) {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_value::<HashMap<String, Vec<String>>>(params["answers"].clone())
+                            .map_err(|e| format!("invalid answers: {e}"))?,
+                    )
+                };
+                self.answer_question(id, text("request_id")?, answers, cx);
+            }
             "threads.patch" => self.patch(id, &params, cx)?,
             other => return Err(format!("unknown method '{other}'")),
         }

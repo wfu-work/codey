@@ -2,17 +2,20 @@
 # Install Codey for a server (no windows): `codey serve`, `codey login`,
 # `codey update`, the thread commands and `codey mcp`.
 #
-#   curl -fsSL https://cdn.codeany.ai/scripts/headless-codeany/install.sh | sh
-#   curl -fsSL https://cdn.codeany.ai/scripts/headless-codeany/install.sh | sh -s -- --login
+#   curl -fsSL https://<your-codey-server>/dl/install.sh | CODEY_SITE_URL=https://<your-codey-server> sh
+#   curl -fsSL https://<your-codey-server>/dl/install.sh | CODEY_SITE_URL=https://<your-codey-server> sh -s -- --login
 #
+# CODEY_CDN / CODEY_SITE_URL: release host base URL (required).
 # CODEY_INSTALL_DIR: where `codey` goes (default ~/.local/bin).
 # CODEY_VERSION: a version to install instead of the latest.
 set -eu
 
-CDN=${CODEY_CDN:-https://cdn.codeany.ai}
+CDN=${CODEY_CDN:-${CODEY_SITE_URL:-}}
+CDN=${CDN%/}
 DIR=${CODEY_INSTALL_DIR:-$HOME/.local/bin}
 
 fail() { echo "codey: $*" >&2; exit 1; }
+[ -n "$CDN" ] || fail "CODEY_CDN or CODEY_SITE_URL is required"
 
 mode=""
 if [ "$#" -gt 0 ]; then
@@ -147,7 +150,7 @@ cat <<EOF
 
 Next:
   codey service install          keep Codey running here, also after a reboot
-  codey login                    sign in with your codeany.ai account
+  codey login                    sign in to your Codey server account
   codey update                   update Codey to the latest release
   codey threads                  the threads here; \`codey --help\` for more
 

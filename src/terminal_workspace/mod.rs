@@ -19,17 +19,22 @@ use std::{
     time::Duration,
 };
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
     i18n::tf,
     pty_host::{MuxMeta, detect_agent_from_text, kill_mux_session_async},
-    terminal::{TerminalExited, TerminalMetaChanged, TerminalTitleChanged, TerminalView},
+    style::{layout, size::TEXT},
+    terminal::{TerminalExited, TerminalMetaChanged, TerminalOpenUrl, TerminalTitleChanged, TerminalView},
 };
 
-pub use super::model::{FocusDirection, SplitAxis};
-use super::model::{PaneNode, TerminalPage, TerminalTab, TerminalWorkspaceStore, WorkspaceTerminals};
+pub use super::model::{FocusDirection, PaneDropZone, SplitAxis};
+use super::model::{
+    FloatingPane, PaneNode, TerminalPage, TerminalTab, TerminalWorkspaceStore, WorkspaceTerminals,
+};
 
 actions!(
     terminal_workspace,
@@ -52,6 +57,7 @@ actions!(
 pub(crate) struct LivePane {
     pub(crate) terminal: Result<Entity<TerminalView>, String>,
     pub(crate) title: SharedString,
+    pub(crate) cwd: Option<PathBuf>,
     pub(crate) agent: Option<String>,
     pub(crate) status: Option<String>,
     pub(crate) status_kind: Option<String>,
@@ -77,6 +83,173 @@ impl Render for SplitDividerDrag {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct DraggedPage {
+    pub(crate) page_id: String,
+    pub(crate) title: SharedString,
+    pub(crate) agent: Option<String>,
+}
+
+impl Render for DraggedPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let glyph: AnyElement = if let Some(agent) = self.agent.as_deref() {
+            crate::agent_icons::agent_icon(agent, px(15.), cx)
+        } else {
+            crate::icons::terminal()
+                .size(px(15.))
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        div()
+            .h(px(32.))
+            .max_w(px(220.))
+            .px_3()
+            .rounded(px(10.))
+            .bg(theme.popover.opacity(0.95))
+            .border_1()
+            .border_color(theme.primary.opacity(0.45))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(TEXT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .child(glyph)
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DraggedTab {
+    pub(crate) page_id: String,
+    pub(crate) tab_id: String,
+    pub(crate) title: SharedString,
+    pub(crate) agent: Option<String>,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let glyph: AnyElement = if let Some(agent) = self.agent.as_deref() {
+            crate::agent_icons::agent_icon(agent, px(15.), cx)
+        } else {
+            crate::icons::terminal()
+                .size(px(15.))
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        div()
+            .h(layout::CONTROL)
+            .max_w(px(210.))
+            .px_2p5()
+            .rounded(px(8.))
+            .bg(theme.background.opacity(0.96))
+            .border_1()
+            .border_color(theme.primary.opacity(0.45))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(TEXT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .child(glyph)
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DraggedPane {
+    pub(crate) page_id: String,
+    pub(crate) tab_id: String,
+    pub(crate) pane_id: String,
+    pub(crate) title: SharedString,
+    pub(crate) path_suffix: Option<SharedString>,
+    pub(crate) agent: Option<String>,
+}
+
+impl Render for DraggedPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let glyph: AnyElement = if let Some(agent) = self.agent.as_deref() {
+            crate::agent_icons::agent_icon(agent, px(15.), cx)
+        } else {
+            crate::icons::terminal()
+                .size(px(15.))
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        div()
+            .w(px(250.))
+            .h(px(36.))
+            .px_3()
+            .rounded(px(10.))
+            .bg(theme.background.opacity(0.96))
+            .border_1()
+            .border_color(theme.primary.opacity(0.55))
+            .shadow_xl()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(TEXT)
+            .child(glyph)
+            .child(
+                div()
+                    .when(self.path_suffix.is_some(), |d| d.flex_none().max_w(px(130.)))
+                    .when(self.path_suffix.is_none(), |d| d.flex_1().min_w_0())
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.path_suffix.clone(), |row, path| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(path),
+                )
+            })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FloatingPaneDrag {
+    pub(crate) pane_id: String,
+    pub(crate) grab_offset: Rc<std::cell::Cell<Point<Pixels>>>,
+}
+
+impl Render for FloatingPaneDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatingResizeEdge {
+    Right,
+    Bottom,
+    BottomRight,
+    Left,
+    BottomLeft,
+}
+
+#[derive(Clone)]
+pub(crate) struct FloatingPaneResize {
+    pub(crate) pane_id: String,
+    pub(crate) edge: FloatingResizeEdge,
+}
+
+impl Render for FloatingPaneResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct TerminalWorkspace {
     pub(crate) store: TerminalWorkspaceStore,
     pub(crate) workspace_id: Option<String>,
@@ -92,7 +265,18 @@ pub struct TerminalWorkspace {
     pub(crate) renaming_tab: Option<(String, String, Entity<InputState>)>,
     _tab_rename_sub: Option<Subscription>,
     pub(crate) sidebar_scroll: ScrollHandle,
+    pub(crate) tabs_scroll: ScrollHandle,
+    pub(crate) last_header_tab: Option<(String, usize, usize)>,
     pub(crate) split_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) page_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) tab_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) pane_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) dragging_page: Option<String>,
+    pub(crate) dragging_tab: Option<String>,
+    pub(crate) dragging_pane: Option<String>,
+    pub(crate) active_split_drag: Option<String>,
+    pub(crate) pane_drop_target: Option<(String, PaneDropZone)>,
     save_task: Option<Task<()>>,
     last_store_json: String,
     last_remote_layout_json: HashMap<String, String>,
@@ -100,9 +284,10 @@ pub struct TerminalWorkspace {
     focus_handle: FocusHandle,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum TerminalWorkspaceEvent {
     Activated,
+    OpenUrl { machine: Option<String>, url: String },
 }
 
 impl EventEmitter<TerminalWorkspaceEvent> for TerminalWorkspace {}
@@ -152,54 +337,64 @@ impl TerminalWorkspace {
                             let ws_id = ws_id.clone();
                             let since = last_mux_rev;
                             async move {
-                                let backend = crate::agl_bridge::backend_for(
-                                    machine.as_deref(),
-                                    crate::sync::SERVICE,
-                                );
-                                let (sessions, next_rev, watch_supported) = if supports_watch {
-                                    match backend
-                                        .call(
-                                            "terminal.sessions.watch",
-                                            serde_json::json!({
-                                                "since": since,
-                                                "timeout_ms": 15_000,
-                                            }),
-                                        )
-                                        .await
-                                    {
-                                        Ok(v) => {
-                                            let rev = v["revision"].as_u64().unwrap_or(since);
-                                            let list: Option<Vec<MuxMeta>> = if v["changed"].as_bool().unwrap_or(true) {
-                                                serde_json::from_value(v["sessions"].clone()).ok()
-                                            } else {
-                                                None
-                                            };
-                                            (list, rev, true)
-                                        }
-                                        Err(err) if err.to_string().contains("unknown method") => {
-                                            let list: Option<Vec<MuxMeta>> = backend
-                                                .call("terminal.sessions", serde_json::json!({}))
-                                                .await
-                                                .ok()
-                                                .and_then(|v| serde_json::from_value(v["sessions"].clone()).ok());
-                                            (list, 0, false)
-                                        }
-                                        Err(_) => {
-                                            tokio::time::sleep(Duration::from_millis(1500)).await;
-                                            (None, since, true)
-                                        }
-                                    }
+                                let (sessions, next_rev, watch_supported) = if machine.is_none() && cfg!(unix) {
+                                    let (rev, _changed, list) =
+                                        crate::pty_host::watch_mux_sessions_remote(since, 15_000).await;
+                                    (list, rev, true)
                                 } else {
-                                    let list: Option<Vec<MuxMeta>> = backend
-                                        .call("terminal.sessions", serde_json::json!({}))
-                                        .await
-                                        .ok()
-                                        .and_then(|v| serde_json::from_value(v["sessions"].clone()).ok());
-                                    (list, 0, false)
+                                    let backend = crate::agl_bridge::backend_for(
+                                        machine.as_deref(),
+                                        crate::sync::SERVICE,
+                                    );
+                                    if supports_watch {
+                                        match backend
+                                            .call(
+                                                "terminal.sessions.watch",
+                                                serde_json::json!({
+                                                    "since": since,
+                                                    "timeout_ms": 15_000,
+                                                }),
+                                            )
+                                            .await
+                                        {
+                                            Ok(v) => {
+                                                let rev = v["revision"].as_u64().unwrap_or(since);
+                                                let list: Option<Vec<MuxMeta>> = if v["changed"].as_bool().unwrap_or(true) {
+                                                    serde_json::from_value(v["sessions"].clone()).ok()
+                                                } else {
+                                                    None
+                                                };
+                                                (list, rev, true)
+                                            }
+                                            Err(err) if err.to_string().contains("unknown method") => {
+                                                let list: Option<Vec<MuxMeta>> = backend
+                                                    .call("terminal.sessions", serde_json::json!({}))
+                                                    .await
+                                                    .ok()
+                                                    .and_then(|v| serde_json::from_value(v["sessions"].clone()).ok());
+                                                (list, 0, false)
+                                            }
+                                            Err(_) => {
+                                                tokio::time::sleep(Duration::from_millis(1500)).await;
+                                                (None, since, true)
+                                            }
+                                        }
+                                    } else {
+                                        let list: Option<Vec<MuxMeta>> = backend
+                                            .call("terminal.sessions", serde_json::json!({}))
+                                            .await
+                                            .ok()
+                                            .and_then(|v| serde_json::from_value(v["sessions"].clone()).ok());
+                                        (list, 0, false)
+                                    }
                                 };
 
                                 let remote_layout: Option<(String, WorkspaceTerminals, String)> =
                                     if machine.is_some() && !pending_save {
+                                        let backend = crate::agl_bridge::backend_for(
+                                            machine.as_deref(),
+                                            crate::sync::SERVICE,
+                                        );
                                         backend
                                             .call(
                                                 "terminal.layout.get",
@@ -246,8 +441,18 @@ impl TerminalWorkspace {
                     if let Some(sessions) = sessions {
                         let next_meta: HashMap<String, MuxMeta> =
                             sessions.into_iter().map(|m| (m.id.clone(), m)).collect();
-                        if next_meta != this.pane_meta {
-                            // Propagate fresh status/agent metadata to attached panes too.
+                        let visibly_changed = next_meta.len() != this.pane_meta.len()
+                            || next_meta.iter().any(|(id, meta)| {
+                                this.pane_meta
+                                    .get(id)
+                                    .is_none_or(|old| !mux_meta_visibly_equal(old, meta))
+                            });
+                        if visibly_changed {
+                            // Propagate fresh status/agent/cwd metadata to attached panes too.
+                            let cwd_updates: Vec<(String, Option<String>)> = next_meta
+                                .iter()
+                                .map(|(id, meta)| (id.clone(), meta.cwd.clone()))
+                                .collect();
                             for (id, meta) in &next_meta {
                                 if let Some(live) = this.panes.get_mut(id) {
                                     if let Some(t) = meta.title.as_deref().filter(|s| !s.is_empty()) {
@@ -262,7 +467,12 @@ impl TerminalWorkspace {
                                 }
                             }
                             this.pane_meta = next_meta;
+                            for (id, cwd) in cwd_updates {
+                                this.sync_pane_cwd(&id, cwd.as_deref(), cx);
+                            }
                             changed = true;
+                        } else {
+                            this.pane_meta = next_meta;
                         }
                     }
 
@@ -273,7 +483,9 @@ impl TerminalWorkspace {
                         {
                             this.store = loaded;
                             this.last_store_json = raw;
-                            this.ensure_active_tab_panes_spawned(cx);
+                            // Defer pane spawning to `render_canvas` / `activate` so hidden
+                            // workspaces (Chats mode or Editor windows) never attach invisible
+                            // 80x24 views to live PTY sessions.
                             changed = true;
                         }
 
@@ -288,7 +500,6 @@ impl TerminalWorkspace {
                             this.last_remote_layout_json.insert(key.clone(), raw);
                             this.store.workspaces.insert(key, layout);
                             this.last_store_json = serde_json::to_string(&this.store).unwrap_or_default();
-                            this.ensure_active_tab_panes_spawned(cx);
                             changed = true;
                         }
                     }
@@ -315,7 +526,18 @@ impl TerminalWorkspace {
             renaming_tab: None,
             _tab_rename_sub: None,
             sidebar_scroll: ScrollHandle::new(),
+            tabs_scroll: ScrollHandle::new(),
+            last_header_tab: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
+            page_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            canvas_bounds: Rc::new(RefCell::new(None)),
+            dragging_page: None,
+            dragging_tab: None,
+            dragging_pane: None,
+            active_split_drag: None,
+            pane_drop_target: None,
             save_task: None,
             last_store_json,
             last_remote_layout_json: HashMap::new(),
@@ -466,11 +688,21 @@ impl TerminalWorkspace {
             .and_then(WorkspaceTerminals::active_page)
             .and_then(|page| {
                 page.active_tab()
-                    .and_then(|tab| tab.root.leaf_cwd(&tab.focused_pane))
+                    .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
                     .or_else(|| page.cwd.clone())
             })
             .or_else(|| self.resolved_default_cwd());
         (self.machine.clone(), dir)
+    }
+
+    pub(crate) fn clear_stale_drag_state(&mut self, cx: &App) {
+        if !cx.has_active_drag() {
+            self.dragging_page = None;
+            self.dragging_tab = None;
+            self.dragging_pane = None;
+            self.active_split_drag = None;
+            self.pane_drop_target = None;
+        }
     }
 
     /// Default home directory for newly created terminal pages (`~` locally,
@@ -496,7 +728,7 @@ impl TerminalWorkspace {
             })
     }
 
-    fn save_now(&mut self) {
+    pub(crate) fn save_now(&mut self) {
         self.save_task = None;
         self.last_store_json = serde_json::to_string(&self.store).unwrap_or_default();
         self.store.save();
@@ -559,7 +791,7 @@ impl TerminalWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.find_pane_cwd(pane_id);
+        let cwd = self.live_pane_cwd(pane_id);
         self.panes.remove(pane_id);
         self.spawn_pane(pane_id.to_string(), cwd, true, cx);
         self.focus_pane_by_id(pane_id, window, cx);
@@ -577,7 +809,7 @@ impl TerminalWorkspace {
         let result = TerminalView::mux(
             self.machine.clone(),
             pane_id.clone(),
-            effective_cwd,
+            effective_cwd.clone(),
             restart,
             cx,
         )
@@ -606,16 +838,33 @@ impl TerminalWorkspace {
                     term,
                     move |this, _, event: &TerminalMetaChanged, cx| {
                         let meta: &MuxMeta = &event.0;
+                        this.pane_meta.insert(id_for_meta.clone(), meta.clone());
+                        let mut changed = this.sync_pane_cwd(&id_for_meta, meta.cwd.as_deref(), cx);
                         if let Some(live) = this.panes.get_mut(&id_for_meta) {
-                            if let Some(t) = meta.title.as_deref().filter(|s| !s.is_empty()) {
+                            if let Some(t) = meta.title.as_deref().filter(|s| !s.is_empty())
+                                && live.title.as_ref() != t
+                            {
                                 live.title = t.to_string().into();
+                                changed = true;
                             }
-                            if meta.agent.is_some() {
+                            if meta.agent.is_some() && live.agent != meta.agent {
                                 live.agent = meta.agent.clone();
+                                changed = true;
                             }
-                            live.status = meta.status.clone();
-                            live.status_kind = meta.status_kind.clone();
-                            live.exited = meta.exited;
+                            if live.status != meta.status {
+                                live.status = meta.status.clone();
+                                changed = true;
+                            }
+                            if live.status_kind != meta.status_kind {
+                                live.status_kind = meta.status_kind.clone();
+                                changed = true;
+                            }
+                            if live.exited != meta.exited {
+                                live.exited = meta.exited;
+                                changed = true;
+                            }
+                        }
+                        if changed {
                             cx.notify();
                         }
                     },
@@ -629,17 +878,34 @@ impl TerminalWorkspace {
                         }
                     },
                 );
-                (title, vec![sub_title, sub_meta, sub_exit])
+                let sub_link = cx.subscribe(
+                    term,
+                    move |_, _, event: &TerminalOpenUrl, cx| {
+                        cx.emit(TerminalWorkspaceEvent::OpenUrl {
+                            machine: event.machine.clone(),
+                            url: event.url.clone(),
+                        });
+                    },
+                );
+                (title, vec![sub_title, sub_meta, sub_exit, sub_link])
             }
             Err(_) => (SharedString::from("Terminal"), Vec::new()),
         };
 
         let detected = detect_agent_from_text(&title).map(str::to_string);
+        let initial_cwd = self
+            .pane_meta
+            .get(&pane_id)
+            .and_then(|m| m.cwd.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or(effective_cwd);
         self.panes.insert(
             pane_id,
             LivePane {
                 terminal: result,
                 title,
+                cwd: initial_cwd,
                 agent: detected,
                 status: None,
                 status_kind: None,
@@ -649,11 +915,49 @@ impl TerminalWorkspace {
         );
     }
 
+    fn sync_pane_cwd(
+        &mut self,
+        pane_id: &str,
+        raw_cwd: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let path = PathBuf::from(raw);
+        let mut changed = false;
+        if let Some(live) = self.panes.get_mut(pane_id)
+            && live.cwd.as_ref() != Some(&path)
+        {
+            live.cwd = Some(path.clone());
+            changed = true;
+        }
+        if self.current_workspace_mut().set_pane_cwd(pane_id, path) {
+            self.schedule_save(cx);
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn live_pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
+        self.panes
+            .get(pane_id)
+            .and_then(|live| live.cwd.clone())
+            .or_else(|| {
+                self.pane_meta
+                    .get(pane_id)
+                    .and_then(|m| m.cwd.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| self.find_pane_cwd(pane_id))
+    }
+
     fn find_pane_cwd(&self, pane_id: &str) -> Option<PathBuf> {
         let ws = self.current_workspace()?;
         let page = ws.active_page()?;
         for tab in &page.tabs {
-            if let Some(cwd) = tab.root.leaf_cwd(pane_id) {
+            if let Some(cwd) = tab.pane_cwd(pane_id) {
                 return Some(cwd);
             }
         }
@@ -669,7 +973,11 @@ impl TerminalWorkspace {
                 return;
             };
             let page_cwd = page.cwd.clone();
-            collect_leaf_specs(&tab.root, &page_cwd)
+            let mut out = collect_leaf_specs(&tab.root, &page_cwd);
+            for fp in &tab.floating_panes {
+                out.push((fp.id.clone(), fp.cwd.clone().or_else(|| page_cwd.clone())));
+            }
+            out
         };
         for (pane_id, cwd) in specs {
             self.ensure_pane_spawned(&pane_id, cwd, cx);
@@ -707,6 +1015,38 @@ impl TerminalWorkspace {
             .unwrap_or_else(|| SharedString::from(fallback.to_string()))
     }
 
+    /// Pane header label: shows only the pane's live abbreviated working directory
+    /// (since the left glyph already identifies any running agent or plain shell).
+    pub(crate) fn pane_header_label(
+        &self,
+        pane_id: &str,
+    ) -> (SharedString, Option<SharedString>) {
+        let live_cwd = self
+            .panes
+            .get(pane_id)
+            .and_then(|live| live.cwd.clone())
+            .or_else(|| {
+                self.pane_meta
+                    .get(pane_id)
+                    .and_then(|m| m.cwd.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        if let Some(cwd) = live_cwd {
+            return (
+                SharedString::from(super::model::abbreviate_home_path(&cwd)),
+                None,
+            );
+        }
+        let raw_title = self.raw_pane_title(pane_id);
+        let fallback_cwd = self
+            .find_pane_cwd(pane_id)
+            .or_else(|| self.resolved_home_cwd());
+        let path = super::model::extract_terminal_path(raw_title, fallback_cwd.as_deref())
+            .unwrap_or_else(super::model::default_shell_name);
+        (SharedString::from(path), None)
+    }
+
     pub(crate) fn tab_display_title(&self, tab: &TerminalTab) -> SharedString {
         if let Some(custom) = tab.title.as_deref().filter(|s| !s.trim().is_empty()) {
             return SharedString::from(custom.to_string());
@@ -737,12 +1077,18 @@ impl TerminalWorkspace {
             return (title, None);
         }
         let raw_title = focused_pane.and_then(|pid| self.raw_pane_title(pid));
+        let live_cwd = focused_pane.and_then(|pid| self.live_pane_cwd(pid));
         let home_fallback = self.resolved_home_cwd();
-        let path_suffix = super::model::extract_terminal_path(
-            raw_title,
-            page.cwd.as_deref().or(home_fallback.as_deref()),
-        )
-        .map(SharedString::from);
+        let path_suffix = live_cwd
+            .as_deref()
+            .map(super::model::abbreviate_home_path)
+            .or_else(|| {
+                super::model::extract_terminal_path(
+                    raw_title,
+                    page.cwd.as_deref().or(home_fallback.as_deref()),
+                )
+            })
+            .map(SharedString::from);
         (
             SharedString::from(super::model::default_shell_name()),
             path_suffix,
@@ -799,11 +1145,12 @@ impl TerminalWorkspace {
             .active_page_mut()
             .and_then(TerminalPage::active_tab_mut)
             .is_some_and(|tab| {
-                if tab.root.contains_pane(pane_id) && tab.focused_pane != pane_id {
+                let raised = tab.bring_floating_to_front(pane_id);
+                if tab.contains_pane(pane_id) && tab.focused_pane != pane_id {
                     tab.focused_pane = pane_id.to_string();
                     true
                 } else {
-                    false
+                    raised
                 }
             });
         self.focus_pane_by_id(pane_id, window, cx);
@@ -998,9 +1345,18 @@ impl TerminalWorkspace {
 
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home_cwd = self.resolved_home_cwd();
-        self.current_workspace_mut().ensure_initial_page(home_cwd);
+        self.current_workspace_mut().ensure_initial_page(home_cwd.clone());
+        let active_cwd = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(|page| {
+                page.active_tab()
+                    .and_then(|tab| self.live_pane_cwd(&tab.focused_pane))
+                    .or_else(|| page.cwd.clone())
+            })
+            .or(home_cwd);
         if let Some(page) = self.current_workspace_mut().active_page_mut() {
-            page.add_tab();
+            page.add_tab_with_cwd(active_cwd);
         }
         self.ensure_active_tab_panes_spawned(cx);
         self.focus_active_pane(window, cx);
@@ -1057,14 +1413,14 @@ impl TerminalWorkspace {
         }
     }
 
-    /// `⌘W`: close the focused pane if the active tab is split, otherwise close
-    /// the active tab.
+    /// `⌘W`: close the focused pane if the active tab is split or has floating panes,
+    /// otherwise close the active tab.
     pub fn close_focused_pane_or_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let split_info = self
             .current_workspace()
             .and_then(WorkspaceTerminals::active_page)
             .and_then(TerminalPage::active_tab)
-            .map(|tab| (tab.root.leaf_count(), tab.focused_pane.clone()));
+            .map(|tab| (tab.root.leaf_count() + tab.floating_panes.len(), tab.focused_pane.clone()));
         match split_info {
             Some((count, pane_id)) if count > 1 => {
                 self.close_pane(&pane_id, window, cx);
@@ -1098,7 +1454,7 @@ impl TerminalWorkspace {
             }
             (page_id, tab)
         };
-        let pane_ids = removed.1.root.leaf_ids();
+        let pane_ids = removed.1.all_pane_ids();
         self.drop_panes(&pane_ids);
         self.closed_tabs.push(ClosedTerminalTab {
             workspace_key,
@@ -1125,7 +1481,7 @@ impl TerminalWorkspace {
             let page_id = page.id.clone();
             let kept = page.tabs.remove(keep_index);
             for tab in page.tabs.drain(..) {
-                removed_panes.extend(tab.root.leaf_ids());
+                removed_panes.extend(tab.all_pane_ids());
                 closed.push(ClosedTerminalTab {
                     workspace_key: workspace_key.clone(),
                     page_id: page_id.clone(),
@@ -1153,7 +1509,7 @@ impl TerminalWorkspace {
             }
             let page_id = page.id.clone();
             for tab in page.tabs.drain((index + 1)..) {
-                removed_panes.extend(tab.root.leaf_ids());
+                removed_panes.extend(tab.all_pane_ids());
                 closed.push(ClosedTerminalTab {
                     workspace_key: workspace_key.clone(),
                     page_id: page_id.clone(),
@@ -1205,6 +1561,20 @@ impl TerminalWorkspace {
     ) {
         let home_cwd = self.resolved_home_cwd();
         self.current_workspace_mut().ensure_initial_page(home_cwd.clone());
+        let target_pane_id = self
+            .current_workspace()
+            .and_then(WorkspaceTerminals::active_page)
+            .and_then(TerminalPage::active_tab)
+            .map(|tab| {
+                if tab.root.contains_pane(&tab.focused_pane) {
+                    tab.focused_pane.clone()
+                } else {
+                    tab.root.first_leaf_id()
+                }
+            });
+        let preferred_cwd = target_pane_id
+            .as_deref()
+            .and_then(|id| self.live_pane_cwd(id));
         let spawned = {
             let Some(page) = self.current_workspace_mut().active_page_mut() else {
                 return;
@@ -1213,7 +1583,7 @@ impl TerminalWorkspace {
             let Some(tab) = page.active_tab_mut() else {
                 return;
             };
-            let new_id = tab.split_focused(axis, page_cwd.clone());
+            let new_id = tab.split_focused_in(axis, preferred_cwd, page_cwd.clone());
             new_id.map(|id| {
                 let cwd = tab.root.leaf_cwd(&id).or(page_cwd);
                 (id, cwd)
@@ -1235,6 +1605,7 @@ impl TerminalWorkspace {
         cx: &mut Context<Self>,
     ) {
         let home_cwd = self.resolved_home_cwd();
+        let preferred_cwd = self.live_pane_cwd(pane_id);
         let spawned = {
             let Some(page) = self.current_workspace_mut().active_page_mut() else {
                 return;
@@ -1243,7 +1614,7 @@ impl TerminalWorkspace {
             let Some(tab) = page.active_tab_mut() else {
                 return;
             };
-            let new_id = tab.split_pane(pane_id, axis, page_cwd.clone());
+            let new_id = tab.split_pane_in(pane_id, axis, preferred_cwd, page_cwd.clone());
             new_id.map(|id| {
                 let cwd = tab.root.leaf_cwd(&id).or(page_cwd);
                 (id, cwd)
@@ -1414,6 +1785,387 @@ impl TerminalWorkspace {
             cx.notify();
         }
     }
+
+    // ---- Native Drag-and-Drop & Floating Pane operations --------------------
+
+    pub(crate) fn reorder_page_at(
+        &mut self,
+        page_id: &str,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_page = Some(page_id.to_string());
+        let page_ids: Vec<String> = self
+            .current_workspace()
+            .map(|ws| ws.pages.iter().map(|p| p.id.clone()).collect())
+            .unwrap_or_default();
+        let Some(current_ix) = page_ids.iter().position(|id| id == page_id) else {
+            return;
+        };
+        let bounds_map = self.page_bounds.borrow();
+        let mut target_ix = current_ix;
+        for (ix, id) in page_ids.iter().enumerate() {
+            if ix == current_ix {
+                continue;
+            }
+            let Some(bounds) = bounds_map.get(id) else {
+                continue;
+            };
+            let mid = bounds.center().y;
+            if ix > current_ix && pointer.y > mid + px(2.) {
+                target_ix = ix;
+            } else if ix < current_ix && pointer.y < mid - px(2.) {
+                target_ix = ix;
+                break;
+            }
+        }
+        drop(bounds_map);
+
+        if target_ix != current_ix && self.current_workspace_mut().move_page(page_id, target_ix) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reorder_tab_at(
+        &mut self,
+        page_id: &str,
+        tab_id: &str,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_tab = Some(tab_id.to_string());
+        let tab_ids: Vec<String> = self
+            .current_workspace()
+            .and_then(|ws| ws.find_page(page_id))
+            .map(|page| page.tabs.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        let Some(current_ix) = tab_ids.iter().position(|id| id == tab_id) else {
+            return;
+        };
+        let bounds_map = self.tab_bounds.borrow();
+        let mut target_ix = current_ix;
+        for (ix, id) in tab_ids.iter().enumerate() {
+            if ix == current_ix {
+                continue;
+            }
+            let Some(bounds) = bounds_map.get(id) else {
+                continue;
+            };
+            let mid = bounds.center().x;
+            if ix > current_ix && pointer.x > mid + px(3.) {
+                target_ix = ix;
+            } else if ix < current_ix && pointer.x < mid - px(3.) {
+                target_ix = ix;
+                break;
+            }
+        }
+        drop(bounds_map);
+
+        if target_ix != current_ix {
+            let moved = self
+                .current_workspace_mut()
+                .find_page_mut(page_id)
+                .is_some_and(|page| page.move_tab(current_ix, target_ix));
+            if moved {
+                self.schedule_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn move_tab_to_page(
+        &mut self,
+        source_page_id: &str,
+        tab_id: &str,
+        target_page_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_tab = None;
+        if self
+            .current_workspace_mut()
+            .move_tab_to_page(source_page_id, tab_id, target_page_id)
+        {
+            self.ensure_active_tab_panes_spawned(cx);
+            self.focus_active_pane(window, cx);
+            self.save_now();
+            cx.emit(TerminalWorkspaceEvent::Activated);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_pane_drop_target(
+        &mut self,
+        source_pane_id: &str,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.dragging_pane.as_deref() != Some(source_pane_id) {
+            self.dragging_pane = Some(source_pane_id.to_string());
+            changed = true;
+        }
+        let next_target = {
+            let docked_ids: Vec<String> = self
+                .current_workspace()
+                .and_then(WorkspaceTerminals::active_page)
+                .and_then(TerminalPage::active_tab)
+                .map(|tab| tab.root.leaf_ids())
+                .unwrap_or_default();
+            let bounds_map = self.pane_bounds.borrow();
+            let mut found = None;
+            for id in docked_ids {
+                if id == source_pane_id {
+                    continue;
+                }
+                let Some(bounds) = bounds_map.get(&id).copied() else {
+                    continue;
+                };
+                if bounds.contains(&pointer) && bounds.size.width > px(1.) && bounds.size.height > px(1.) {
+                    let rx = ((pointer.x - bounds.origin.x) / bounds.size.width).clamp(0.0, 1.0);
+                    let ry = ((pointer.y - bounds.origin.y) / bounds.size.height).clamp(0.0, 1.0);
+                    let zone = compute_pane_drop_zone(rx, ry);
+                    found = Some((id, zone));
+                    break;
+                }
+            }
+            found
+        };
+        if self.pane_drop_target != next_target {
+            self.pane_drop_target = next_target;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_pane_drop(
+        &mut self,
+        drag: &DraggedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_pane = None;
+        let Some((target_id, zone)) = self.pane_drop_target.take() else {
+            cx.notify();
+            return;
+        };
+        let moved = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .is_some_and(|tab| tab.move_pane(&drag.pane_id, &target_id, zone));
+        if moved {
+            self.focus_pane_by_id(&drag.pane_id, window, cx);
+            self.save_now();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn move_pane_to_tab(
+        &mut self,
+        drag: &DraggedPane,
+        target_page_id: &str,
+        target_tab_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_pane = None;
+        self.pane_drop_target = None;
+        if self.current_workspace_mut().move_pane_to_tab(
+            &drag.page_id,
+            &drag.tab_id,
+            &drag.pane_id,
+            target_page_id,
+            target_tab_id,
+        ) {
+            self.ensure_active_tab_panes_spawned(cx);
+            self.focus_pane_by_id(&drag.pane_id, window, cx);
+            self.save_now();
+            cx.emit(TerminalWorkspaceEvent::Activated);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn float_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let floated = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .is_some_and(|tab| tab.float_pane(pane_id));
+        if floated {
+            self.focus_pane_by_id(pane_id, window, cx);
+            self.save_now();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dock_floating_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let docked = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .is_some_and(|tab| tab.dock_floating_pane(pane_id));
+        if docked {
+            self.focus_pane_by_id(pane_id, window, cx);
+            self.save_now();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_floating_minimized(
+        &mut self,
+        pane_id: &str,
+        minimized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .is_some_and(|tab| tab.set_floating_minimized(pane_id, minimized));
+        if changed {
+            self.focus_active_pane(window, cx);
+            self.save_now();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn move_floating_pane_at(
+        &mut self,
+        pane_id: &str,
+        grab_offset: Point<Pixels>,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = *self.canvas_bounds.borrow() else {
+            return;
+        };
+        if canvas.size.width <= px(1.) || canvas.size.height <= px(1.) {
+            return;
+        }
+        let changed = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .and_then(|tab| tab.floating_panes.iter_mut().find(|fp| fp.id == pane_id))
+            .is_some_and(|fp| {
+                let next_x = (pointer.x - grab_offset.x - canvas.origin.x) / canvas.size.width;
+                let next_y = (pointer.y - grab_offset.y - canvas.origin.y) / canvas.size.height;
+                let prev = (fp.x, fp.y);
+                fp.x = next_x;
+                fp.y = next_y;
+                fp.clamp_geometry();
+                (fp.x - prev.0).abs() > 1e-4 || (fp.y - prev.1).abs() > 1e-4
+            });
+        if changed {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resize_floating_pane_at(
+        &mut self,
+        pane_id: &str,
+        edge: FloatingResizeEdge,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = *self.canvas_bounds.borrow() else {
+            return;
+        };
+        if canvas.size.width <= px(1.) || canvas.size.height <= px(1.) {
+            return;
+        }
+        let rx = ((pointer.x - canvas.origin.x) / canvas.size.width).clamp(0.0, 1.0);
+        let ry = ((pointer.y - canvas.origin.y) / canvas.size.height).clamp(0.0, 1.0);
+        let changed = self
+            .current_workspace_mut()
+            .active_page_mut()
+            .and_then(TerminalPage::active_tab_mut)
+            .and_then(|tab| tab.floating_panes.iter_mut().find(|fp| fp.id == pane_id))
+            .is_some_and(|fp| {
+                let prev = (fp.x, fp.y, fp.width, fp.height);
+                match edge {
+                    FloatingResizeEdge::Right => {
+                        fp.width = (rx - fp.x).clamp(FloatingPane::MIN_WIDTH, 1.0 - fp.x);
+                    }
+                    FloatingResizeEdge::Bottom => {
+                        fp.height = (ry - fp.y).clamp(FloatingPane::MIN_HEIGHT, 1.0 - fp.y);
+                    }
+                    FloatingResizeEdge::BottomRight => {
+                        fp.width = (rx - fp.x).clamp(FloatingPane::MIN_WIDTH, 1.0 - fp.x);
+                        fp.height = (ry - fp.y).clamp(FloatingPane::MIN_HEIGHT, 1.0 - fp.y);
+                    }
+                    FloatingResizeEdge::Left => {
+                        let right = fp.x + fp.width;
+                        let new_x = rx.clamp(0.0, (right - FloatingPane::MIN_WIDTH).max(0.0));
+                        fp.x = new_x;
+                        fp.width = right - new_x;
+                    }
+                    FloatingResizeEdge::BottomLeft => {
+                        let right = fp.x + fp.width;
+                        let new_x = rx.clamp(0.0, (right - FloatingPane::MIN_WIDTH).max(0.0));
+                        fp.x = new_x;
+                        fp.width = right - new_x;
+                        fp.height = (ry - fp.y).clamp(FloatingPane::MIN_HEIGHT, 1.0 - fp.y);
+                    }
+                }
+                fp.clamp_geometry();
+                (fp.x - prev.0).abs() > 1e-4
+                    || (fp.y - prev.1).abs() > 1e-4
+                    || (fp.width - prev.2).abs() > 1e-4
+                    || (fp.height - prev.3).abs() > 1e-4
+            });
+        if changed {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+}
+
+fn compute_pane_drop_zone(rx: f32, ry: f32) -> PaneDropZone {
+    const EDGE: f32 = 0.28;
+    let d_left = rx;
+    let d_right = 1.0 - rx;
+    let d_top = ry;
+    let d_bottom = 1.0 - ry;
+    let min_edge = d_left.min(d_right).min(d_top).min(d_bottom);
+    if min_edge >= EDGE {
+        return PaneDropZone::Center;
+    }
+    if min_edge == d_left {
+        PaneDropZone::Left
+    } else if min_edge == d_right {
+        PaneDropZone::Right
+    } else if min_edge == d_top {
+        PaneDropZone::Top
+    } else {
+        PaneDropZone::Bottom
+    }
+}
+
+fn mux_meta_visibly_equal(a: &MuxMeta, b: &MuxMeta) -> bool {
+    a.id == b.id
+        && a.cwd == b.cwd
+        && a.title == b.title
+        && a.agent == b.agent
+        && a.status == b.status
+        && a.status_kind == b.status_kind
+        && a.exited == b.exited
 }
 
 fn collect_leaf_specs(node: &PaneNode, fallback_cwd: &Option<PathBuf>) -> Vec<(String, Option<PathBuf>)> {
@@ -1446,4 +2198,7 @@ pub use ui::{
     SplitPaneRight, TerminalWorkspace, TerminalWorkspaceEvent, ToggleZoomPane,
 };
 #[cfg(feature = "app")]
-pub(crate) use ui::SplitDividerDrag;
+pub(crate) use ui::{
+    DraggedPage, DraggedPane, DraggedTab, FloatingPaneDrag, FloatingPaneResize,
+    FloatingResizeEdge, SplitDividerDrag,
+};

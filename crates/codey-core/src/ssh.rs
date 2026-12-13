@@ -5,7 +5,7 @@
 //! Existing conversations move to their owner after a durable acknowledgement.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -202,6 +202,9 @@ pub struct SshState {
     endpoints: Mutex<HashMap<String, Endpoints>>,
     pty_unsupported: Mutex<HashMap<String, Endpoints>>,
     setting_up: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// `(server_id, account_device_id)` pairs already submitted for automatic
+    /// relay enrollment during this process lifetime.
+    auto_shared: Mutex<HashSet<(String, String)>>,
 }
 
 impl SshState {
@@ -213,6 +216,7 @@ impl SshState {
             endpoints: Mutex::new(HashMap::new()),
             pty_unsupported: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashMap::new()),
+            auto_shared: Mutex::new(HashSet::new()),
         }
     }
 
@@ -229,6 +233,7 @@ impl SshState {
         self.endpoints.lock().unwrap().remove(id);
         self.pty_unsupported.lock().unwrap().remove(id);
         self.core_tried.lock().unwrap().remove(id);
+        self.auto_shared.lock().unwrap().retain(|(sid, _)| sid != id);
     }
 }
 
@@ -818,7 +823,7 @@ impl std::fmt::Display for PtyUnsupported {
 impl std::error::Error for PtyUnsupported {}
 
 /// Whether `err` means the remote SSH server (or an un-restarted local engine)
-/// cannot tunnel `codeany.pty` over SSH yet, so the terminal view should fall
+/// cannot tunnel `codey.pty` over SSH yet, so the terminal view should fall
 /// back to a direct `ssh -t` shell.
 pub fn is_pty_unsupported(err: &anyhow::Error) -> bool {
     if err.chain().any(|cause| cause.is::<PtyUnsupported>()) {
@@ -1001,7 +1006,7 @@ async fn tunnel_once(server: &Server, endpoint: &Endpoint, url: &str, target: Tu
             if target == TunnelTarget::Pty {
                 let confirmed = resp
                     .headers()
-                    .get("x-codeany-service")
+                    .get("x-codey-service")
                     .and_then(|v| v.to_str().ok())
                     == Some("pty");
                 if !confirmed {
@@ -1061,7 +1066,11 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
     let mut had_pty_unsupported = false;
     if let Some(known) = cached {
         match tunnel(&server, &known, target).await {
-            Ok(ws) => return Ok(ws),
+            Ok(ws) => {
+                drop(_guard);
+                spawn_auto_share(server);
+                return Ok(ws);
+            }
             Err(err) if err.is::<PtyUnsupported>() => {
                 if SSH_STATE.pty_unsupported.lock().unwrap().get(&server.id) == Some(&known) {
                     return Err(err);
@@ -1095,6 +1104,8 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
             if target == TunnelTarget::Pty {
                 SSH_STATE.pty_unsupported.lock().unwrap().remove(&server.id);
             }
+            drop(_guard);
+            spawn_auto_share(server);
             Ok(ws)
         }
         Err(err) => {
@@ -1106,9 +1117,46 @@ async fn connect_target(machine: &str, target: TunnelTarget) -> Result<remote::W
     }
 }
 
-/// Enroll this particular SSH server when its owner explicitly selects
-/// sharing. Only a single-use invitation crosses SSH, on stdin. The
-/// account's device credential always stays with its issuing device.
+async fn enroll_connected_server(server: &Server) -> Result<String> {
+    let invitation = remote::enrollment_invite().await?;
+    let command = r#"export CODEY_HOME="$HOME/.codey"
+bin="$CODEY_HOME/remote/codey"
+if [ ! -x "$bin" ]; then bin=$(command -v codey || echo /Applications/Codey.app/Contents/MacOS/codey); fi
+exec "$bin" service enroll-ssh"#;
+    run(server, command, serde_json::to_vec(&invitation)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
+}
+
+/// Best-effort background enrollment of a connected SSH server into the
+/// signed-in Codey account so other devices can reach it automatically.
+fn spawn_auto_share(server: Server) {
+    let Some((_, account_device_id)) = remote::account() else { return };
+    if !SSH_STATE.auto_shared.lock().unwrap().insert((server.id.clone(), account_device_id)) {
+        return;
+    }
+    crate::agl_bridge::runtime().spawn(async move {
+        let machine = server.machine();
+        if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
+            return;
+        }
+        if let Err(err) = enroll_connected_server(&server).await {
+            eprintln!("codey: automatic account enrollment for SSH server '{}' failed: {err:#}", server.name);
+        }
+    });
+}
+
+/// Enroll all currently connected SSH servers into the signed-in account.
+pub fn auto_share_connected() {
+    let connected_ids: Vec<String> = SSH_STATE.endpoints.lock().unwrap().keys().cloned().collect();
+    for id in connected_ids {
+        if let Some(server) = server_of(&format!("{PREFIX}{id}")) {
+            spawn_auto_share(server);
+        }
+    }
+}
+
+/// Enroll this particular SSH server into the signed-in account. Only a
+/// single-use invitation crosses SSH, on stdin. The account's device
+/// credential always stays with its issuing device.
 pub async fn share_with_account(id: &str) -> Result<String> {
     let machine = format!("{PREFIX}{id}");
     let server = server_of(&machine).ok_or_else(removed)?;
@@ -1116,12 +1164,7 @@ pub async fn share_with_account(id: &str) -> Result<String> {
     if server_of(&machine).is_none_or(|s| !s.same_connection(&server)) {
         bail!("the SSH server changed during setup");
     }
-    let invitation = remote::enrollment_invite().await?;
-    let command = r#"export CODEY_HOME="$HOME/.codey"
-bin="$CODEY_HOME/remote/codey"
-if [ ! -x "$bin" ]; then bin=$(command -v codey || echo /Applications/Codey.app/Contents/MacOS/codey); fi
-exec "$bin" service enroll-ssh"#;
-    run(&server, command, serde_json::to_vec(&invitation)?, SETUP_TIMEOUT).await.map(|s| s.trim().into())
+    enroll_connected_server(&server).await
 }
 
 // ---- What Codey on a device would do --------------------------------------

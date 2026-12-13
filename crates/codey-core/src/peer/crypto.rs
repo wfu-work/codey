@@ -46,7 +46,7 @@ pub fn fingerprint(public_key: &str) -> String {
 pub fn pairing_code(a: &str, b: &str) -> String {
     let mut keys = [a.trim().to_string(), b.trim().to_string()];
     keys.sort();
-    let digest = Sha256::digest(format!("codeany-pairing/v1\n{}\n{}", keys[0], keys[1]).as_bytes());
+    let digest = Sha256::digest(format!("codey-pairing/v1\n{}\n{}", keys[0], keys[1]).as_bytes());
     let code = code_chars(&digest, 8);
     format!("{}-{}", &code[..4], &code[4..])
 }
@@ -65,7 +65,7 @@ pub fn is_peer_id(id: &str) -> bool {
 pub(super) fn pairing_psk(secret: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     hkdf::Hkdf::<Sha256>::new(None, secret)
-        .expand(b"codeany-pairing/v1", &mut out)
+        .expand(b"codey-pairing/v1", &mut out)
         .expect("32 bytes is a valid HKDF length");
     out
 }
@@ -79,7 +79,7 @@ pub(super) fn random_key() -> [u8; 32] {
 
 pub(super) fn ticket_key(master: &[u8; 32], ticket: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    hkdf::Hkdf::<Sha256>::new(Some(b"codeany-direct/v1"), master)
+    hkdf::Hkdf::<Sha256>::new(Some(b"codey-direct/v1"), master)
         .expand(ticket, &mut out)
         .expect("32 bytes is a valid HKDF length");
     out
@@ -287,7 +287,7 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Resu
 }
 
 pub(super) fn prologue(mode: u8) -> Vec<u8> {
-    let mut p = b"codeany-peer/v1 ".to_vec();
+    let mut p = b"codey-peer/v1 ".to_vec();
     p.push(mode);
     p
 }

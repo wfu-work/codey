@@ -2,7 +2,7 @@
 //! user's other machines, with keys only those machines ever hold.
 //!
 //! Each Codey has an X25519 identity (`~/.codey/nex-identity.json`, 0600).
-//! Two of them pair the way Termany's devices do:
+//! Two of them pair via an authorization code or QR code:
 //!
 //! ```text
 //!   device A (connects)                       device B (is connected to)
@@ -22,19 +22,19 @@
 //! `IK` between paired devices (both static keys authenticated, ephemeral
 //! keys for forward secrecy), `IKpsk2` for a pairing request (the secret from
 //! the authorization code as PSK). The same listener serves LAN / tailnet
-//! connections and, through the `codeany.e2e` relay service, connections the
+//! connections and, through the `codey.e2e` relay service, connections the
 //! nex relay carries — it then only ever sees ciphertext.
 //!
 //! After the handshake the client sends one JSON line (`{"service":"agl"}`,
 //! `{"ping":true}`, …), the host answers one, and a service request then
 //! carries a WebSocket both ways.
 //!
-//! Devices of one account that are not paired get a direct link too, the
-//! way Termany's `nex.direct` does it. The relay stays the source of trust:
+//! Devices of one account that are not paired get a direct link too.
+//! The relay stays the source of trust:
 //!
 //! ```text
 //!   client                       relay                        host
-//!     | -- "codeany.e2e" stream --> | -------------------------> |
+//!     | -- "codey.e2e" stream ---> | -------------------------> |
 //!     | <-- ticket, key, addresses  | <------------------------- |
 //!     | ===== Noise NNpsk0 to 192.168.x / 100.x (no relay) ====> |
 //! ```
@@ -71,7 +71,7 @@ use crate::i18n::{t, tf};
 
 /// Prefix of a shareable public key (base64url, 32 bytes), as in nex.
 pub const PUBLIC_KEY_PREFIX: &str = "nexpk1.";
-const INVITE_PREFIX: &str = "codeany1.";
+const INVITE_PREFIX: &str = "codey1.";
 /// Where Codey listens for paired devices unless told otherwise; the dev
 /// build (`~/.codey-dev`) uses the next port so both can run.
 pub const DEFAULT_PORT: u16 = 47430;

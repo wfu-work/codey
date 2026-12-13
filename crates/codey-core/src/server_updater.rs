@@ -3,7 +3,7 @@
 //! Server releases are published to `{cdn}/releases/server/latest.txt`:
 //! ```text
 //! version 0.1.25
-//! linux-x86_64 https://cdn.codeany.ai/releases/0.1.25/codeany-server_0.1.25_linux_x86_64.tar.gz <sha256>
+//! linux-x86_64 https://cdn.example.com/releases/0.1.25/codey-server_0.1.25_linux_x86_64.tar.gz <sha256>
 //! ```
 //!
 //! When running as a headless release build (`!cfg!(feature = "app")`),
@@ -148,7 +148,10 @@ fn http_client() -> Result<reqwest::Client> {
 
 async fn fetch_index() -> Result<(String, String)> {
     let cdn = crate::paths::server_cdn();
-    let cdn = cdn.trim_end_matches('/').to_string();
+    let cdn = cdn.trim().trim_end_matches('/').to_string();
+    if cdn.is_empty() {
+        bail!("no update CDN or Codey server URL configured");
+    }
     let url = format!("{cdn}/releases/server/latest.txt");
     let body = http_client()?
         .get(&url)
@@ -587,28 +590,28 @@ mod tests {
     fn parses_server_release_index_and_checks_cdn_and_sha() {
         let index = "\
 version 0.1.26
-linux-x86_64 https://cdn.codeany.ai/releases/0.1.26/codeany-server_0.1.26_linux_x86_64.tar.gz 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-macos-aarch64 https://cdn.codeany.ai/releases/0.1.26/codeany-server_0.1.26_macos_aarch64.tar.gz fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+linux-x86_64 https://cdn.example.com/releases/0.1.26/codey-server_0.1.26_linux_x86_64.tar.gz 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+macos-aarch64 https://cdn.example.com/releases/0.1.26/codey-server_0.1.26_macos_aarch64.tar.gz fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 ";
-        let release = parse_server_index(index, "linux-x86_64", "https://cdn.codeany.ai")
+        let release = parse_server_index(index, "linux-x86_64", "https://cdn.example.com")
             .unwrap()
             .unwrap();
         assert_eq!(release.version, "0.1.26");
         assert!(release.url.ends_with("linux_x86_64.tar.gz"));
         assert_eq!(parse_latest_version(index).as_deref(), Some("0.1.26"));
-        assert!(parse_server_index(index, "windows-x86_64", "https://cdn.codeany.ai").unwrap().is_none());
+        assert!(parse_server_index(index, "windows-x86_64", "https://cdn.example.com").unwrap().is_none());
 
         let evil = "\
 version 0.1.26
 linux-x86_64 https://evil.example/codey.tar.gz 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ";
-        assert!(parse_server_index(evil, "linux-x86_64", "https://cdn.codeany.ai").is_err());
+        assert!(parse_server_index(evil, "linux-x86_64", "https://cdn.example.com").is_err());
 
         let bad_sha = "\
 version 0.1.26
-linux-x86_64 https://cdn.codeany.ai/releases/0.1.26/a.tar.gz not-a-sha
+linux-x86_64 https://cdn.example.com/releases/0.1.26/a.tar.gz not-a-sha
 ";
-        assert!(parse_server_index(bad_sha, "linux-x86_64", "https://cdn.codeany.ai").is_err());
+        assert!(parse_server_index(bad_sha, "linux-x86_64", "https://cdn.example.com").is_err());
     }
 
     #[test]

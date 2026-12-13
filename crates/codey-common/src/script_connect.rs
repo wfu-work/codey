@@ -33,6 +33,8 @@ pub fn command_for_server(platform: Platform, server_url: Option<&str>) -> Resul
 }
 
 fn command_for_base(platform: Platform, raw_base: &str) -> Result<ScriptCommand> {
+    let raw_base = raw_base.trim();
+    ensure!(!raw_base.is_empty(), "no Codey server URL configured");
     let parsed = url::Url::parse(raw_base)?;
     ensure!(
         matches!(parsed.scheme(), "https" | "http")
@@ -44,34 +46,19 @@ fn command_for_base(platform: Platform, raw_base: &str) -> Result<ScriptCommand>
         "invalid installer server base URL"
     );
     let base = parsed.as_str().trim_end_matches('/');
-    let is_legacy_cdn = base == crate::paths::DEFAULT_SERVER_CDN;
     let command = match platform {
         Platform::Unix => {
             let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-            if is_legacy_cdn {
-                let url = format!("{base}/scripts/headless-codeany/install.sh");
-                format!("curl -fsSL {} | sh -s -- --login", quote(&url))
-            } else {
-                let url = format!("{base}/dl/install.sh");
-                format!("curl -fsSL {} | CODEY_SITE_URL={} sh -s -- --login", quote(&url), quote(base))
-            }
+            let url = format!("{base}/dl/install.sh");
+            format!("curl -fsSL {} | CODEY_SITE_URL={} sh -s -- --login", quote(&url), quote(base))
         }
         Platform::Windows => {
-            if is_legacy_cdn {
-                let url = format!("{base}/scripts/headless-codeany/install.ps1").replace('\'', "''");
-                format!("& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))) -Login")
-            } else {
-                let url = format!("{base}/dl/install.ps1").replace('\'', "''");
-                let srv = base.replace('\'', "''");
-                format!("& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))) -Server '{srv}' -Login")
-            }
+            let url = format!("{base}/dl/install.ps1").replace('\'', "''");
+            let srv = base.replace('\'', "''");
+            format!("& ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '{url}'))) -Server '{srv}' -Login")
         }
         Platform::Agent => {
-            let skill_url = if is_legacy_cdn {
-                format!("{base}/skills/headless-codeany/SKILL.md")
-            } else {
-                format!("{base}/dl/SKILL.md")
-            };
+            let skill_url = format!("{base}/dl/SKILL.md");
             crate::i18n::tf(
                 "Read and follow {url} to install and set up the Codey server on this machine, start the background service, and guide me through signing in.",
                 &[("url", skill_url)],

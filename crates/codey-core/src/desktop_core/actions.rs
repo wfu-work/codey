@@ -31,6 +31,7 @@ pub enum Action {
     RetryPending(u64, String),
     Stop(u64),
     Answer(u64, String, String),
+    AnswerQuestion(u64, String, Option<std::collections::HashMap<String, Vec<String>>>),
     DeleteWorkspace(String),
     RemoveThread(u64, bool),
     SaveTask(Box<ScheduledTask>),
@@ -285,6 +286,7 @@ pub(super) fn act(e: &mut Engine, cx: &mut Cx<Engine>, action: Action) -> Result
         Action::RetryPending(id, turn) => e.retry_pending_prompt(id, &turn, cx),
         Action::Stop(id) => e.stop(id, cx),
         Action::Answer(id, req, decision) => e.answer(id, req, &decision, cx),
+        Action::AnswerQuestion(id, req, answers) => e.answer_question(id, req, answers, cx),
         Action::DeleteWorkspace(id) => e.delete_workspace(&id, cx),
         Action::RemoveThread(id, propagate) => e.remove_thread(id, propagate, cx),
         Action::SaveTask(task) => e.save_task(*task, cx),
@@ -420,6 +422,8 @@ macro_rules! preference_fields {
             remote_enabled_agents,
             agent_args,
             language,
+            auto_archive_days,
+            idle_compaction,
             flat_project_threads,
             project_sort,
             tabs,
@@ -431,8 +435,10 @@ macro_rules! preference_fields {
     };
 }
 pub(super) fn preferences(s: &Store) -> Value {
-    macro_rules! get { ($($field:ident),*) => { json!({$(stringify!($field): &s.$field),*}) }; }
-    preference_fields!(get)
+    let mut map = serde_json::Map::new();
+    macro_rules! get { ($($field:ident),*) => { $(map.insert(stringify!($field).into(), json!(&s.$field));)* }; }
+    preference_fields!(get);
+    Value::Object(map)
 }
 
 pub fn set_preferences(s: &mut Store, values: &Value) -> Result<()> {
@@ -525,6 +531,12 @@ fn apply_edits(e: &mut Engine, cx: &mut Cx<Engine>, edits: Edits) -> Result<()> 
     }
     if prefs.get("enabled_agents").is_some() {
         e.configure_pending_bots(cx);
+    }
+    if prefs.get("auto_archive_days").is_some() {
+        e.sweep_auto_archive(cx);
+    }
+    if prefs.get("idle_compaction").is_some() {
+        e.sweep_idle_compaction(cx);
     }
     shared.borrow().store.save();
     if prefs.get("language").is_some() {

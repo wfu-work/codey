@@ -40,7 +40,7 @@ impl Settings {
             let hint = if pending {
                 t("Waiting for you to approve in the browser…")
             } else {
-                t("Sign in to connect a server through your codeany.ai account.")
+                t("Sign in to connect a server through your account.")
             };
             return Self::tab_toolbar(
                 hint.into(),
@@ -138,7 +138,7 @@ impl Settings {
                 };
                 let hint = match (platform, copied) {
                     (Platform::Unix | Platform::Windows, true) => t(
-                        "Command copied. Run it on your server and follow the prompt to sign in with the same codeany.ai account.",
+                        "Command copied. Run it on your server and follow the prompt to sign in with the same account.",
                     ),
                     (Platform::Unix | Platform::Windows, false) => t(
                         "Run this command in your server's terminal to install Codey, start the background service, and sign in.",
@@ -264,7 +264,7 @@ impl Settings {
                             .text_size(TEXT)
                             .text_color(theme.muted_foreground)
                             .child(t(
-                                "No script-connected devices yet. Run the command above on a server and sign in with the same codeany.ai account.",
+                                "No script-connected devices yet. Run the command above on a server and sign in with the same account.",
                             )),
                         cx,
                     )
@@ -284,7 +284,7 @@ impl Settings {
 
         div()
             .child(Self::tab_toolbar(
-                t("Run the command on your server or send the prompt to an agent there, then sign in with the same codeany.ai account.").into(),
+                t("Run the command on your server or send the prompt to an agent there, then sign in with the same account.").into(),
                 None,
                 cx,
             ))

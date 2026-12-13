@@ -23,10 +23,20 @@ use gpui_kit::{App, AsyncApp, Global};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const FEED: &str = "https://cdn.codeany.ai/releases/desktop/latest.json";
-/// Packages are only taken from here.
-const CDN: &str = "https://cdn.codeany.ai/";
+/// Optional release CDN base URL; empty disables automatic CDN update checks unless `CODEY_CDN` is set.
+const DEFAULT_CDN: &str = "";
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+
+fn update_cdn() -> Option<String> {
+    std::env::var("CODEY_CDN")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = DEFAULT_CDN.trim().trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+}
 
 /// The newer version that can be installed, if any.
 #[derive(PartialEq, Eq)]
@@ -80,7 +90,7 @@ struct Package {
 }
 
 pub fn start(cx: &mut App) -> bool {
-    if cfg!(debug_assertions) || std::env::var_os("CODEY_NO_UPDATES").is_some() {
+    if cfg!(debug_assertions) || std::env::var_os("CODEY_NO_UPDATES").is_some() || update_cdn().is_none() {
         return false;
     }
     let (sender, mut requests) = mpsc::unbounded();
@@ -156,7 +166,10 @@ async fn install(package: Package, cx: &mut AsyncApp) {
     .await;
     match installed {
         // The installer, or the relaunch, starts the new version.
-        Ok(()) => cx.update(|cx| cx.quit()),
+        Ok(()) => cx.update(|cx| {
+            crate::device_cli::stop_desktop_listener();
+            cx.quit();
+        }),
         Err(err) => set_activity(cx, Activity::Failed(format!("{err:#}"))),
     }
 }
@@ -170,13 +183,16 @@ fn client() -> Result<reqwest::Client> {
 
 /// The newer version this install can take, with its package.
 async fn latest() -> Result<Option<(String, Package)>> {
+    let cdn = update_cdn().ok_or_else(|| anyhow!("no update CDN configured"))?;
+    let feed_url = format!("{cdn}/releases/desktop/latest.json");
+    let cdn_prefix = format!("{cdn}/");
     let feed: Feed = client()?
-        .get(FEED)
+        .get(&feed_url)
         .header("Cache-Control", "no-cache")
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .context("cannot reach cdn.codeany.ai")?
+        .with_context(|| format!("cannot reach {cdn}"))?
         .error_for_status()?
         .json()
         .await?;
@@ -191,7 +207,7 @@ async fn latest() -> Result<Option<(String, Package)>> {
     Ok(platform
         .files
         .into_iter()
-        .find(|file| file.kind == kind && file.url.starts_with(CDN))
+        .find(|file| file.kind == kind && file.url.starts_with(&cdn_prefix))
         .map(|file| (platform.version, file)))
 }
 
@@ -335,7 +351,7 @@ mod tests {
     #[test]
     fn reads_the_feed() {
         let feed: Feed = serde_json::from_str(
-            r#"{"windows":{"version":"0.1.18","files":[{"kind":"setup","url":"https://cdn.codeany.ai/releases/0.1.18/CodeAny_0.1.18_x64_setup.exe","sha256":"ab"}]},"linux":{"version":"0.1.18"}}"#,
+            r#"{"windows":{"version":"0.1.18","files":[{"kind":"setup","url":"https://cdn.example.com/releases/0.1.18/Codey_0.1.18_x64_setup.exe","sha256":"ab"}]},"linux":{"version":"0.1.18"}}"#,
         )
         .unwrap();
         assert_eq!(feed.windows.unwrap().files[0].kind, "setup");

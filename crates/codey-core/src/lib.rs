@@ -36,4 +36,5 @@ pub mod sync;
 pub mod tasks;
 pub mod terminal_model;
 pub mod threads;
+pub mod turn_cards;
 pub mod usage;

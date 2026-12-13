@@ -6,13 +6,6 @@ use super::*;
 use crate::agl_bridge::ConnState;
 use crate::ssh::{Auth, Server};
 
-/// Feedback for a relay enrollment requested from this dialog.
-pub(super) enum Share {
-    Pending,
-    Joined,
-    Failed(String),
-}
-
 /// How the form's last connection test went.
 enum Test {
     None,
@@ -37,6 +30,7 @@ pub(super) struct SshForm {
     /// Tells a test's answer apart from one for what the form said before.
     edits: u64,
     saving: bool,
+    last_ready: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -109,7 +103,7 @@ impl Settings {
             })
             .collect();
         name.update(cx, |input, cx| input.focus(window, cx));
-        self.ssh_form = Some(SshForm {
+        let mut form = SshForm {
             id: server.map(|s| s.id),
             name,
             host,
@@ -120,19 +114,28 @@ impl Settings {
             test: Test::None,
             edits: 0,
             saving: false,
+            last_ready: false,
             error: None,
             _subscriptions: subscriptions,
-        });
+        };
+        form.last_ready = form.server(cx).is_some();
+        self.ssh_form = Some(form);
         self.ssh_error = None;
         cx.notify();
     }
 
     fn ssh_form_edited(&mut self, cx: &mut Context<Self>) {
+        let ready = self.ssh_form.as_ref().is_some_and(|form| form.server(cx).is_some());
         if let Some(form) = &mut self.ssh_form {
             form.edits += 1;
+            let had_test = !matches!(form.test, Test::None);
             form.test = Test::None;
-            form.error = None;
-            cx.notify();
+            let had_error = form.error.take().is_some();
+            let ready_changed = ready != form.last_ready;
+            form.last_ready = ready;
+            if had_test || had_error || ready_changed {
+                cx.notify();
+            }
         }
     }
 
@@ -203,23 +206,6 @@ impl Settings {
         }).detach();
     }
 
-    fn share_ssh_server(&mut self, id: String, cx: &mut Context<Self>) {
-        if matches!(self.ssh_shares.get(&id), Some(Share::Pending)) { return; }
-        self.ssh_shares.insert(id.clone(), Share::Pending);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = device_call::<String>("devices.ssh_share", json!({ "id": id })).await;
-            this.update(cx, |this, cx| {
-                let status = match result {
-                    Ok(_) => { this.load_devices(cx); Share::Joined }
-                    Err(err) => Share::Failed(err.to_string()),
-                };
-                this.ssh_shares.insert(id, status);
-                cx.notify();
-            }).ok();
-        }).detach();
-    }
-
     /// The device menus list the servers too.
     fn ssh_servers_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.agent_panel.upgrade() {
@@ -256,7 +242,7 @@ impl Settings {
         let servers = crate::ssh::servers();
         let measuring = self.measuring;
         let mut section = div().child(Self::tab_toolbar(
-            t("Connect a server over SSH. Codey installs its background service automatically so you can use the agents on the server.").into(),
+            t("Connect a server over SSH. Codey installs its background service automatically and shares it with your account when signed in.").into(),
             None,
             cx,
         ));
@@ -333,9 +319,6 @@ impl Settings {
                     Some(ConnState::Connecting) => (theme.warning, Some(t("Connecting…")), None),
                     None => (theme.muted_foreground, None, None),
                 };
-            let signed_in = self.device_state.as_ref().is_some_and(|s| s.account.is_some());
-            let share = self.ssh_shares.get(&server.id).filter(|_| signed_in);
-            let share_id = server.id.clone();
             let (edit, ask, remove) = (server.clone(), server.id.clone(), server.id.clone());
             let (actions, confirmation) = if self.confirm == Some(Confirm::RemoveSsh(server.id.clone())) {
                 let confirmation = self.confirm_row(
@@ -357,14 +340,6 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(signed_in, |row| row.child(
-                        Button::new(("share-ssh-server", ix))
-                            .outline()
-                            .app_label(t("Share with my account"))
-                            .disabled(matches!(share, Some(Share::Pending)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.share_ssh_server(share_id.clone(), cx)))
-                            .app_tooltip(t("Let devices on my Codey account run agents on this server.")),
-                    ))
                     .child(
                         Button::new(("edit-ssh-server", ix))
                             .ghost()
@@ -416,14 +391,6 @@ impl Settings {
                                             }),
                                     )
                                     .child(div().text_size(TEXT).text_color(theme.muted_foreground).child(server.address()))
-                                    .when_some(share, |row, share| {
-                                        let (color, text) = match share {
-                                            Share::Pending => (theme.muted_foreground, t("Connecting…").to_string()),
-                                            Share::Joined => (theme.success, t("Server shared with your account.").to_string()),
-                                            Share::Failed(err) => (theme.danger, err.clone()),
-                                        };
-                                        row.child(div().text_size(TEXT).text_color(color).child(text))
-                                    })
                                     .when_some(error, |this, error| {
                                         this.child(div().text_size(TEXT).text_color(theme.danger).child(error))
                                     }),

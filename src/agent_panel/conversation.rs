@@ -52,8 +52,7 @@ impl AgentPanel {
         )
         .size_full();
 
-        let active_thread = self.active_thread().map(|t| t.clone());
-        let composer = self.render_composer(active_thread.as_ref(), window, cx);
+        let composer = self.composer_view.clone();
 
         div()
             .size_full()
@@ -235,7 +234,7 @@ impl AgentPanel {
                                         .overflow_hidden()
                                         .child(crate::style::markdown(
                                             ("rail-answer", row),
-                                            normalize_message_bold(&answer).into_owned(),
+                                            answer.clone(),
                                             cx,
                                         )),
                                 )
@@ -332,7 +331,7 @@ impl AgentPanel {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 let live = n == last && running && turn.end.is_none();
                 let probe_rev = if thread.machine.is_some() { self.remote_probe_rev } else { 0 };
-                (n, turn.user, live, turn.end, turn.ms, probe_rev).hash(&mut h);
+                (n, turn.user, live, turn.end, turn.ms, probe_rev, self.choice_card_rev).hash(&mut h);
                 for &ix in turn.user.iter().chain(&turn.work).chain(&turn.visible) {
                     let item = &thread.items[ix];
                     (ix, std::mem::discriminant(item), crate::threads::item_weight(item)).hash(&mut h);
@@ -1022,7 +1021,7 @@ impl AgentPanel {
         )
     }
 
-    pub(super) fn render_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_empty(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.follow_workspace_device();
         if let Some(notice) = self.render_device_notice(false, cx) {
             return notice;
@@ -1050,7 +1049,7 @@ impl AgentPanel {
                     .mt(px(28.))
                     .w_full()
                     .max_w(layout::NEW_CHAT_COMPOSER_MAX)
-                    .child(self.render_composer(None, window, cx)),
+                    .child(self.composer_view.clone()),
             )
             .into_any_element()
     }
@@ -1204,10 +1203,58 @@ impl AgentPanel {
                 }
                 let (machine, workspace) = self.thread_location(thread_id);
                 let panel = cx.entity().downgrade();
+                if let Some(card) = codey_core::turn_cards::extract_choice_card_from_text(&text) {
+                    let (can_interact, next_user_text) = {
+                        let s = self.s();
+                        let is_busy = s.is_busy(thread_id);
+                        let next_user = s.thread(thread_id).and_then(|t| {
+                            t.items.get(ix + 1..).and_then(|rest| {
+                                rest.iter().find_map(|item| match item {
+                                    ChatItem::User(u) => Some(u.text.clone()),
+                                    _ => None,
+                                })
+                            })
+                        });
+                        (!streaming && !is_busy && next_user.is_none(), next_user)
+                    };
+                    let mut col = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(layout::SPACE_2)
+                        .text_size(TEXT)
+                        .line_height(relative(1.6));
+                    if !card.prefix_markdown.is_empty() {
+                        col = col.child(bind_markdown_links(
+                            crate::style::markdown(("msg-pre", ix), card.prefix_markdown.clone(), cx).selectable(true),
+                            panel.clone(),
+                            machine.clone(),
+                            workspace.clone(),
+                        ));
+                    }
+                    col = col.child(self.render_choice_card(
+                        thread_id,
+                        ix,
+                        &card,
+                        can_interact,
+                        next_user_text.as_deref(),
+                        cx,
+                    ));
+                    if !card.suffix_markdown.is_empty() {
+                        col = col.child(bind_markdown_links(
+                            crate::style::markdown(("msg-post", ix), card.suffix_markdown.clone(), cx).selectable(true),
+                            panel,
+                            machine,
+                            workspace,
+                        ));
+                    }
+                    return col.into_any_element();
+                }
                 let md = bind_markdown_links(
                     crate::style::markdown(
                         ("msg", ix),
-                        normalize_message_bold(&text).into_owned(),
+                        text.clone(),
                         cx,
                     )
                     .selectable(true),
@@ -1475,6 +1522,20 @@ impl AgentPanel {
                     .into_any_element()
             }
             ChatItem::TurnEnd { .. } => div().into_any_element(),
+            ChatItem::Question {
+                request_id,
+                questions,
+                answers,
+                resolved_by,
+            } => self.render_native_question_card(
+                thread_id,
+                ix,
+                request_id,
+                questions,
+                answers.as_ref(),
+                resolved_by.as_deref(),
+                cx,
+            ),
             ChatItem::Approval {
                 request_id,
                 title,

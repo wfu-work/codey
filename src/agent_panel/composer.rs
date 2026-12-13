@@ -192,6 +192,9 @@ impl AgentPanel {
                 }
                 menu
             })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("workspace-picker", *open, cx);
+            }))
             .into_any_element()
     }
 
@@ -280,6 +283,9 @@ impl AgentPanel {
                 }
                 menu
             })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("branch-picker", *open, cx);
+            }))
             .into_any_element())
     }
 
@@ -342,7 +348,7 @@ impl AgentPanel {
         }
     }
 
-    pub(super) fn render_composer(&mut self, thread: Option<&Thread>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_composer(&self, thread: Option<&Thread>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         // A group chat runs no agent of its own: its bots work, each in its
         // own thread, and anything written goes to all of them.
@@ -351,7 +357,6 @@ impl AgentPanel {
         let is_bot_composer = thread.is_some_and(|t| t.is_bot_chat() || t.is_group_chat());
         let show_agent_controls = !is_bot_composer && picked_bot.is_none();
         let show_model_picker = show_agent_controls;
-        self.sync_composer_for_mode(thread, is_bot_composer, window, cx);
         let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
         let running = group_busy || thread.is_some_and(|t| self.s().running.contains(&t.id));
         let composer = self.composer.read(cx).value();
@@ -382,6 +387,9 @@ impl AgentPanel {
                 let retry = entity.clone();
                 Popover::new("agents-error")
                     .anchor(Anchor::BottomLeft)
+                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                        this.set_composer_menu_open("agents-error", *open, cx);
+                    }))
                     .trigger(
                         Button::new("agents-error-button")
                             .ghost()
@@ -545,7 +553,10 @@ impl AgentPanel {
                     ));
                 }
                 menu
-            });
+            })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("access-picker", *open, cx);
+            }));
 
         let action_size = if is_bot_composer { px(32.) } else { layout::CONTROL };
         let action = div()
@@ -578,78 +589,52 @@ impl AgentPanel {
                 }
             });
 
-        // Back at a large conversation after its cache expired: the next
-        // message pays for all of it again, which a new thread avoids.
-        let stale_notice = thread
-            .filter(|t| !running && !self.stale_dismissed.contains(&t.id))
-            .and_then(|t| Some((t.id, t.stale_large_context(now_secs())?)))
+        // Back at a large Claude thread after its prompt cache expired: offer a
+        // lightweight Compact toggle chip right beside Send (like T3 Code) so
+        // the next message compacts first unless the user opts to keep full history.
+        let compact_chip = thread
+            .filter(|_| !is_bot_composer)
+            .and_then(|t| Some((t.id, self.resume_compaction_tokens(t, running)?)))
             .map(|(id, tokens)| {
-                let button = |key: &'static str, label: &'static str, primary: bool| {
-                    div()
-                        .id(key)
-                        .h(layout::CONTROL)
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .rounded(layout::RADIUS)
-                        .text_size(TEXT)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .map(|this| {
-                            if primary {
-                                this.bg(theme.primary)
-                                    .text_color(theme.primary_foreground)
-                                    .hover(|this| this.bg(theme.primary_hover))
-                            } else {
-                                this.bg(theme.secondary).hover(|this| this.bg(theme.secondary_hover))
-                            }
-                        })
-                        .child(t(label))
+                let keep = self.keep_full_history.contains(&id);
+                let tok = format_tokens(tokens);
+                let label = if keep {
+                    tf("Keep {tokens}", &[("tokens", tok.clone())])
+                } else {
+                    tf("Compact {tokens}", &[("tokens", tok.clone())])
                 };
-                div()
-                    .mb(layout::SPACE_2)
-                    .p(layout::SPACE_3)
-                    .flex()
-                    .flex_col()
-                    .gap(layout::SPACE_2)
-                    .rounded(layout::RADIUS)
-                    .border_1()
-                    .border_color(theme.warning.opacity(0.35))
-                    .bg(theme.warning.opacity(0.06))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(layout::SPACE_2)
-                            .text_size(TEXT)
-                            .child(Icon::new(IconName::CircleAlert).size(ICON).text_color(theme.warning))
-                            .child(div().flex_1().min_w_0().child(tf(
-                                "Over an hour since the last reply, so the agent's cache has expired: your next message sends all {tokens} tokens of this conversation again, using much more of your quota. For a new task, a new thread is far cheaper.",
-                                &[("tokens", format_tokens(tokens))],
-                            ))),
+                let tip = if keep {
+                    tf(
+                        "Next send keeps all {tokens} tokens. Click to compact first.",
+                        &[("tokens", tok)],
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(layout::SPACE_2)
-                            .child(
-                                button("stale-new-thread", "Start a new thread", true)
-                                    .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
-                            )
-                            .child(button("stale-continue", "Continue here", false).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.stale_dismissed.insert(id);
-                                    this.focus_composer(window, cx);
-                                    cx.notify();
-                                },
-                            ))),
+                } else {
+                    tf(
+                        "Cache expired: next send compacts {tokens} tokens first. Click to keep full history.",
+                        &[("tokens", tok)],
                     )
+                };
+                Button::new("composer-compact-toggle")
+                    .ghost()
+                    .small()
+                    .h(layout::CONTROL)
+                    .when(!keep, |this| this.bg(theme.accent.opacity(0.6)))
+                    .text_color(if keep { theme.muted_foreground } else { theme.foreground })
+                    .app_icon(IconName::Minimize)
+                    .child(div().text_size(TEXT).child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.keep_full_history.remove(&id) {
+                            this.keep_full_history.insert(id);
+                        }
+                        this.notify_composer(cx);
+                        cx.notify();
+                    }))
+                    .app_tooltip(tip)
             });
 
         let attachments_view = (!self.attachments.is_empty()).then(|| self.render_composer_attachments(&theme, cx));
         let input_box = if is_bot_composer {
-            let expanded = self.update_bot_composer_expanded(&composer, cx);
-            self.render_bot_composer_box(expanded, attachments_view, action, will_queue && can_send, &theme, cx)
+            self.render_bot_composer_box(self.bot_composer_expanded, attachments_view, action, will_queue && can_send, &theme, cx)
         } else {
             self.with_composer_file_drop(
                 div()
@@ -719,6 +704,9 @@ impl AgentPanel {
                                             }),
                                     )
                                 })
+                                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                    this.set_composer_menu_open("composer-add", *open, cx);
+                                }))
                         })
                         .when(show_agent_controls, |this| this.child(access_picker))
                         .child(div().flex_1())
@@ -733,6 +721,9 @@ impl AgentPanel {
                         })
                         .when(show_model_picker, |this| {
                             this.child(agent_picker).child(div().w(layout::SPACE_1))
+                        })
+                        .when_some(compact_chip, |this, chip| {
+                            this.child(chip).child(div().w(layout::SPACE_1))
                         })
                         .child(action),
                 )
@@ -771,7 +762,6 @@ impl AgentPanel {
             .flex_col()
             .when_some(thread.and_then(|t| self.render_background_tasks(t.id, cx)), |this, tasks| this.child(tasks))
             .when_some(thread.and_then(|t| self.render_pending_prompts(t.id, cx)), |this, queue| this.child(queue))
-            .children(stale_notice)
             .child(self.with_mention_menu(thread, input_box, window, cx))
             .when(!bar_empty, |this| this.child(context_bar))
             .into_any_element()
@@ -781,7 +771,7 @@ impl AgentPanel {
     /// it is serving a bot conversation (single-line pill) or a normal chat.
     pub(super) fn sync_composer_for_mode(
         &mut self,
-        thread: Option<&Thread>,
+        placeholder_name: Option<String>,
         is_bot_composer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -795,16 +785,7 @@ impl AgentPanel {
             self.composer.update(cx, |composer, cx| composer.set_auto_grow(min_rows, 12, cx));
         }
         let placeholder: SharedString = if is_bot_composer {
-            let name = thread.and_then(|t| {
-                t.bot
-                    .as_deref()
-                    .and_then(|id| self.s().store.bot(id).map(|b| b.name.clone()))
-                    .or_else(|| {
-                        let title = display_title(&t.title);
-                        (!title.is_empty()).then_some(title)
-                    })
-            });
-            match name {
+            match placeholder_name {
                 Some(name) => tf("Message {name}", &[("name", name)]).into(),
                 None => t("Ask anything, or describe a change to make").into(),
             }
@@ -816,9 +797,7 @@ impl AgentPanel {
         }
     }
 
-    /// Track whether the bot composer should show as a single-line pill or an
-    /// expanded multi-line card.
-    pub(super) fn update_bot_composer_expanded(&mut self, text: &str, cx: &App) -> bool {
+    pub(super) fn compute_bot_composer_expanded(&self, text: &str, cx: &App) -> bool {
         let state = self.composer.read(cx);
         let wrap_rows = state.display_map().wrap_row_count();
         let fits_single_line = if text.is_empty() {
@@ -833,13 +812,19 @@ impl AgentPanel {
         } else {
             false
         };
-        self.bot_composer_expanded = next_bot_composer_expanded(
+        next_bot_composer_expanded(
             self.bot_composer_expanded,
             text,
             !self.attachments.is_empty(),
             wrap_rows,
             fits_single_line,
-        );
+        )
+    }
+
+    /// Track whether the bot composer should show as a single-line pill or an
+    /// expanded multi-line card.
+    pub(super) fn update_bot_composer_expanded(&mut self, text: &str, cx: &App) -> bool {
+        self.bot_composer_expanded = self.compute_bot_composer_expanded(text, cx);
         self.bot_composer_expanded
     }
 
@@ -1024,7 +1009,10 @@ impl AgentPanel {
                             panel.update(cx, |this, cx| this.attach_images(window, cx)).ok();
                         }),
                 )
-            });
+            })
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.set_composer_menu_open("composer-add", *open, cx);
+            }));
 
         let panel = cx.entity().downgrade();
         let textarea = Textarea::new(&self.composer)

@@ -55,6 +55,10 @@ const PUBLISH_DELAY: std::time::Duration = std::time::Duration::from_millis(100)
 
 /// How often scheduled tasks are checked for one that is due.
 const TASKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often background thread housekeeping (auto-archive & idle compaction) runs.
+const HOUSEKEEPING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Brief startup delay before the first housekeeping pass runs.
+const HOUSEKEEPING_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
 /// A run with no end after this long is given up on, so its task runs again.
 const TASK_RUN_TIMEOUT_SECS: i64 = 24 * 60 * 60;
 
@@ -187,6 +191,25 @@ fn estimate_items_bytes(items: &[crate::threads::ChatItem]) -> usize {
                         + options.iter().map(String::len).sum::<usize>()
                         + decision.as_ref().map_or(0, String::len)
                 }
+                ChatItem::Question { request_id, questions, answers, resolved_by } => {
+                    request_id.len()
+                        + questions
+                            .iter()
+                            .map(|q| {
+                                q.id.len()
+                                    + q.prompt.len()
+                                    + q.options.iter().map(|o| o.label.len()).sum::<usize>()
+                            })
+                            .sum::<usize>()
+                        + answers
+                            .as_ref()
+                            .map_or(0, |m| {
+                                m.iter()
+                                    .map(|(k, v)| k.len() + v.iter().map(String::len).sum::<usize>())
+                                    .sum()
+                            })
+                        + resolved_by.as_ref().map_or(0, String::len)
+                }
                 ChatItem::Plan(entries) => {
                     entries.iter().map(|e| e.content.len() + e.status.len() + 16).sum()
                 }
@@ -233,6 +256,9 @@ pub struct Shared {
     pub remote: state::RemoteState,
     /// Group routing state and in-flight peer exchanges.
     pub bot_runtime: state::BotRuntimeState,
+    /// Last turn timestamp (`TurnEnd.at`) for which proactive `BeforeCacheExpires`
+    /// idle compaction was already dispatched, keyed by thread id.
+    idle_compacted_turn: HashMap<u64, u64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -362,6 +388,24 @@ impl Engine {
         })
         .detach();
 
+        // Auto-archive inactive threads and proactively compact idle Claude threads.
+        cx.spawn(async move |this, cx| {
+            rt::sleep(HOUSEKEEPING_INITIAL_DELAY).await;
+            loop {
+                if this
+                    .update(cx, |this, cx| {
+                        this.sweep_auto_archive(cx);
+                        this.sweep_idle_compaction(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                rt::sleep(HOUSEKEEPING_INTERVAL).await;
+            }
+        })
+        .detach();
+
         // The account's other machines come online and go.
         cx.spawn(async move |this, cx| {
             loop {
@@ -456,9 +500,23 @@ impl Engine {
             configure.0 = Some(patch.access.clone());
         }
         thread.title = patch.title;
-        thread.settled = patch.settled;
+        let newly_settled = patch.settled && !thread.settled;
+        if patch.settled != thread.settled {
+            thread.mark_settled(patch.settled, crate::threads::now_secs());
+        }
         if workspace_here {
             thread.workspace = patch.workspace;
+        }
+        if newly_settled {
+            for set in &mut s.store.tabs {
+                set.retain_threads(|t| t != id);
+            }
+            if !s.is_busy(id)
+                && !s.has_running_task(id)
+                && let Some(live_session) = s.sessions.remove(&id)
+            {
+                agl_bridge::backend(live_session.machine.as_deref()).close(live_session.id);
+            }
         }
         s.store.save();
         drop(s);

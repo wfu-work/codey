@@ -3,6 +3,7 @@
 use crate::style::AppButtonStyle as _;
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -206,12 +207,17 @@ pub struct Workspace {
     terminal_workspace: Entity<TerminalWorkspace>,
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
+    chat_tabs_scroll: ScrollHandle,
+    last_chat_tab: Cell<Option<(usize, usize)>>,
     git: RepoSnapshot,
     overview_open: bool,
     overview_model_picker: bool,
     overview_access_picker: bool,
     overview_git: Option<OverviewGitEntry>,
     overview_poll: Option<Task<()>>,
+    /// Active chat-tab context menu token used to temporarily hide native webviews.
+    chat_tab_menu_id: usize,
+    chat_tab_menu_open: bool,
     show_sidebar: bool,
     sidebar_width: Pixels,
     surfaces_width: Pixels,
@@ -398,6 +404,11 @@ impl Workspace {
                         this.enter_terminal_mode(window, cx);
                     }
                 }
+                TerminalWorkspaceEvent::OpenUrl { machine, url } => {
+                    this.surfaces.update(cx, |surfaces, cx| {
+                        surfaces.open_url_on(machine.clone(), url.clone(), window, cx);
+                    });
+                }
             }),
             cx.observe_in(&terminal_workspace, window, |this, _, window, cx| {
                 if this.is_terminal_mode(cx) {
@@ -420,6 +431,7 @@ impl Workspace {
                 this.sync_agent_surface_location(window, cx);
                 this.sync_terminal_workspace_context(cx);
                 this.sync_chrome(cx);
+                this.sync_surface_overlay(window, cx);
                 cx.notify();
             }));
         }
@@ -447,12 +459,16 @@ impl Workspace {
             terminal_workspace,
             tabs: Vec::new(),
             active_tab: None,
+            chat_tabs_scroll: ScrollHandle::new(),
+            last_chat_tab: Cell::new(None),
             git: RepoSnapshot::default(),
             overview_open: false,
             overview_model_picker: false,
             overview_access_picker: false,
             overview_git: None,
             overview_poll: None,
+            chat_tab_menu_id: 0,
+            chat_tab_menu_open: false,
             show_sidebar: true,
             sidebar_width: SIDEBAR_DEFAULT,
             surfaces_width: SURFACES_DEFAULT,
@@ -794,6 +810,7 @@ impl Render for Workspace {
         let choice = self.agent_panel.read(cx).theme_choice();
         crate::style::use_theme(&choice, window, cx);
         let theme = cx.theme().clone();
+        self.sync_surface_overlay(window, cx);
 
         let reserve_window_buttons = !cfg!(target_os = "macos") || !window.is_fullscreen();
         let terminal_mode = self.is_terminal_mode(cx);

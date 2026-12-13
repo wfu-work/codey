@@ -289,10 +289,27 @@ impl AgentPanel {
         let sent = self.hub.update(cx, |hub, cx| hub.send_to_group(id, message, cx));
         if sent {
             self.group_follow = true;
+            self.group_list.set_follow_mode(FollowMode::Tail);
         }
         sent
     }
 
+}
+
+/// One virtualized row in a bot or group chat transcript.
+pub(super) enum GroupChatRow {
+    Intro,
+    Message {
+        ix: usize,
+        next_reply_ix: Option<usize>,
+        divider: Option<String>,
+        gap_px: f32,
+        show_sender: bool,
+    },
+    Working {
+        bot_id: String,
+    },
+    BottomSpacer,
 }
 
 mod chat;
@@ -302,6 +319,7 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
+pub(super) use helpers::has_mention_query;
 use helpers::{
     bot_sender_header, bot_sender_identity, last_chat_preview, live_bot_step_label,
     markdown_preview_text, mention_query, prepare_reply_bubbles, render_markdown_bubble,

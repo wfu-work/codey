@@ -1,4 +1,4 @@
-//! Shortcuts, About, updates, and sibling products settings sections.
+//! Shortcuts, About, and update settings sections.
 
 use super::*;
 
@@ -245,105 +245,6 @@ impl Settings {
                     .rounded_xl()
                     .bg(theme.secondary.opacity(0.35))
                     .children(links),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn render_products(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let total = self.products.len();
-        let rows = self.products.iter().enumerate().map(|(ix, product)| {
-            let url = crate::products::product_link(product, "codey-desktop");
-            let icon: AnyElement = if let Some(path) = self.product_icons.get(&product.id) {
-                img(path.clone())
-                    .size(px(40.))
-                    .rounded(px(10.))
-                    .object_fit(ObjectFit::Cover)
-                    .flex_none()
-                    .into_any_element()
-            } else {
-                let initial = product
-                    .name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_ascii_uppercase()
-                    .to_string();
-                div()
-                    .size(px(40.))
-                    .rounded(px(10.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.primary.opacity(0.14))
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.primary)
-                    .child(initial)
-                    .into_any_element()
-            };
-            div()
-                .id(("product-link", ix))
-                .px(px(16.))
-                .py(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(14.))
-                .cursor_pointer()
-                .when(ix + 1 < total, |this| {
-                    this.border_b_1().border_color(theme.border.opacity(0.6))
-                })
-                .hover(|this| this.bg(theme.list_hover))
-                .child(icon)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(TEXT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(product.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(TEXT)
-                                .text_color(theme.muted_foreground)
-                                .child(product.localized_summary().to_string()),
-                        ),
-                )
-                .child(
-                    Icon::new(IconName::SquareArrowOutUpRight)
-                        .size(ICON)
-                        .text_color(theme.muted_foreground)
-                        .flex_none(),
-                )
-                .on_click(move |_, _, cx| cx.open_url(&url))
-        });
-
-        div()
-            .child(Self::heading("More from Us", cx))
-            .child(
-                div()
-                    .mb_3()
-                    .text_size(TEXT)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .child(t("Our Other Apps")),
-            )
-            .child(
-                div()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded_xl()
-                    .bg(theme.secondary.opacity(0.35))
-                    .children(rows),
             )
             .into_any_element()
     }

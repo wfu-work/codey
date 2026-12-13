@@ -89,6 +89,9 @@ pub struct SurfaceHost {
     /// Active popup/context menu token used to temporarily hide native webviews.
     menu_id: usize,
     menu_open: bool,
+    /// Whether an external GPUI overlay (e.g. model picker, overview popover)
+    /// is open and could overlap a native webview in this panel.
+    overlay_covered: bool,
 }
 
 impl EventEmitter<SurfaceHostEvent> for SurfaceHost {}
@@ -112,6 +115,7 @@ impl SurfaceHost {
             chrome: Chrome::default(),
             menu_id: 0,
             menu_open: false,
+            overlay_covered: false,
         }
     }
 
@@ -213,6 +217,7 @@ impl SurfaceHost {
             let next = self.open.iter().position(|o| self.extension_allowed(o.extension.manifest().id));
             self.active = next;
             if let Some(next_ix) = next.filter(|_| self.visible && !self.launcher) {
+                self.open[next_ix].surface.set_occluded(self.is_occluded(), window, cx);
                 self.open[next_ix].surface.set_active(true, window, cx);
             }
         }
@@ -241,6 +246,19 @@ impl SurfaceHost {
         self.open.iter().position(|o| o.extension.manifest().id == id && o.title.is_none())
     }
 
+    fn host(&self, cx: &Context<Self>) -> Host {
+        let weak = cx.entity().downgrade();
+        Host::new(move |request, window, cx| {
+            // Surfaces often issue requests from inside their own click or
+            // subscriber callbacks while still leased; defer so switching tabs
+            // or updating contexts runs after the caller releases its lease.
+            let weak = weak.clone();
+            window.defer(cx, move |window, cx| {
+                weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
+            });
+        })
+    }
+
     /// Show a surface, opening it if needed. Returns whether it is shown.
     pub fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.extension_allowed(id) {
@@ -257,10 +275,7 @@ impl SurfaceHost {
         if extension.unavailable(&self.ctx).is_some() {
             return false;
         }
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let surface = extension.build(&self.ctx, host, window, cx);
         self.open.push(OpenSurface { extension, surface, title: None, preview: None });
         self.visible = true;
@@ -281,10 +296,7 @@ impl SurfaceHost {
         if extension.unavailable(&self.ctx).is_some() {
             return None;
         }
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let surface = extension.build(&self.ctx, host, window, cx);
         self.open.push(OpenSurface { extension, surface, title, preview: None });
         self.visible = true;
@@ -326,6 +338,8 @@ impl SurfaceHost {
         cx: &mut Context<Self>,
     ) {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "terminal").cloned() else { return };
+        let host = self.host(cx);
+        terminal.update(cx, |surface, cx| surface.set_host(host, window, cx));
         self.open.push(OpenSurface { extension, surface: Box::new(terminal), title: Some(title), preview: None });
         self.visible = true;
         self.activate(self.open.len() - 1, window, cx);
@@ -351,10 +365,7 @@ impl SurfaceHost {
         let Some(extension) = self.extensions.iter().find(|e| e.manifest().id == "preview").cloned() else {
             return;
         };
-        let weak = cx.entity().downgrade();
-        let host = Host::new(move |request, window, cx| {
-            weak.update(cx, |this, cx| this.handle(request, window, cx)).ok();
-        });
+        let host = self.host(cx);
         let preview = Some((machine.clone(), path.clone()));
         let surface: Box<dyn Surface> = Box::new(cx.new(|cx| {
             surfaces::PreviewSurface::new(machine, path, host, window, cx)
@@ -405,6 +416,7 @@ impl SurfaceHost {
         }
         let launcher = self.showing_launcher();
         if let Some(open) = self.active.and_then(|ix| self.open.get(ix)) {
+            open.surface.set_occluded(self.is_occluded(), window, cx);
             open.surface.set_active(visible && !launcher, window, cx);
         }
         if visible && launcher {
@@ -430,6 +442,7 @@ impl SurfaceHost {
         }
         self.active = Some(ix);
         if let Some(open) = self.open.get(ix) {
+            open.surface.set_occluded(self.is_occluded(), window, cx);
             open.surface.set_active(true, window, cx);
         }
         cx.notify();
@@ -442,26 +455,35 @@ impl SurfaceHost {
         }
     }
 
-    fn sync_active_webview(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active.and_then(|ix| self.open.get(ix))
-            && matches!(tab.extension.manifest().id, "browser" | "preview")
-        {
-            tab.surface
-                .set_active(self.visible && !self.showing_launcher() && !self.menu_open, window, cx);
+    fn is_occluded(&self) -> bool {
+        self.menu_open || self.overlay_covered
+    }
+
+    fn sync_occluded(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let occluded = self.is_occluded();
+        for open in &self.open {
+            open.surface.set_occluded(occluded, window, cx);
+        }
+    }
+
+    pub fn set_overlay_covered(&mut self, covered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_covered != covered {
+            self.overlay_covered = covered;
+            self.sync_occluded(window, cx);
         }
     }
 
     fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         self.menu_id = self.menu_id.wrapping_add(1);
         self.menu_open = true;
-        self.sync_active_webview(window, cx);
+        self.sync_occluded(window, cx);
         self.menu_id
     }
 
     fn close_menu(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_id == id {
             self.menu_open = false;
-            self.sync_active_webview(window, cx);
+            self.sync_occluded(window, cx);
         }
     }
 
@@ -582,6 +604,9 @@ impl SurfaceHost {
                     && let Some(ix) = self.index_of("browser") {
                         self.open[ix].surface.open_url(&url, window, cx);
                     }
+            }
+            Request::OpenUrlOn { machine, url } => {
+                self.open_url_on(machine, url, window, cx);
             }
         }
     }

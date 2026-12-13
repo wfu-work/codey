@@ -57,8 +57,6 @@ mod project_filter;
 #[cfg(feature = "app")]
 mod project_picker;
 #[cfg(feature = "app")]
-mod products;
-#[cfg(feature = "app")]
 mod search_palette;
 #[cfg(feature = "app")]
 mod style;
@@ -178,7 +176,7 @@ pub fn set_app_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(t("Refresh"), RefreshProject),
         ]),
-        // As Termany's: windows have a menu of their own.
+        // Desktop windows keep their own menu bar.
         Menu::new(t("Window")).items([
             MenuItem::action(t("New Window"), NewWindow),
             MenuItem::separator(),
@@ -268,6 +266,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("serve") {
         std::process::exit(serve::run());
     }
+    // `codey pty-daemon`: standalone persistent terminal multiplexer daemon.
+    if args.first().map(String::as_str) == Some("pty-daemon") {
+        std::process::exit(pty_host::run_daemon());
+    }
     if args.first().map(String::as_str) == Some("link") {
         std::process::exit(remote::serve_cli(&args));
     }
@@ -322,15 +324,15 @@ fn run_app() {
     serve::raise_nofile_limit();
     // Only the background service owns the database writer, agent sessions
     // and device listeners. A second desktop launch reopens the first GUI.
-    let window_lock = match device_cli::window_lock() {
-        Ok(lock) => lock,
-        Err(err) => {
-            if let Err(show) = device_cli::reopen_window() {
-                desktop_startup_error(format!("{err} ({show:#})"));
-            }
-            return;
-        }
+    let window_lock = match device_cli::acquire_or_reopen_window() {
+        Ok(device_cli::WindowStartup::Acquired(lock)) => lock,
+        Ok(device_cli::WindowStartup::Reopened) => return,
+        Err(err) => desktop_startup_error(format!("{err:#}")),
     };
+    // Publish `window.json` as soon as we own `window.lock`, before attaching
+    // to the background service, so a second launch immediately wakes this
+    // instance instead of racing the lock.
+    let mut desktop_listener = device_cli::start_desktop_listener();
     let attach_and_snapshot = || -> anyhow::Result<desktop_core::Snapshot> {
         desktop_core::attach()?;
         let value = device_cli::desktop_call("snapshot", serde_json::json!({"deltas":true}))?;
@@ -343,10 +345,22 @@ fn run_app() {
     }) {
         Ok(snapshot) => snapshot,
         Err(err) => {
+            device_cli::stop_desktop_listener();
             drop(window_lock);
             desktop_startup_error(format!("Could not open Codey.\n\n{err:#}"))
         }
     };
+    // If `codey service stop` asked the window to close while attaching, exit
+    // cleanly without flashing a window.
+    if let Some((_, windows)) = desktop_listener.as_mut() {
+        while let Ok(action) = windows.try_recv() {
+            if matches!(action, device_cli::WindowAction::Close) {
+                device_cli::stop_desktop_listener();
+                drop(window_lock);
+                return;
+            }
+        }
+    }
     let initial_root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -378,13 +392,14 @@ fn run_app() {
             // Last: it keeps the bindings above and adds the rebindable ones.
             keymap::init(cx);
 
-            device_cli::start(cx, background::show);
+            device_cli::attach(cx, desktop_listener, background::show);
 
             cx.on_action(|_: &Quit, cx| background::quit(cx));
             cx.on_action(|_: &QuitCompletely, cx| background::quit_completely(cx));
             cx.on_app_quit(|_| {
                 // The windows closing now are the ones to open next time.
                 tray::stop();
+                device_cli::stop_desktop_listener();
                 hub::quitting();
                 async {}
             })
@@ -433,4 +448,6 @@ fn run_app() {
             #[cfg(target_os = "macos")]
             macos_install::prompt_if_needed(cx);
         });
+    device_cli::stop_desktop_listener();
+    drop(window_lock);
 }

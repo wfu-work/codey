@@ -1,11 +1,11 @@
 ---
 name: headless-codey
-description: Install the Codey standalone server, start its background service, and sign in with a codeany.ai account so Codey Desktop can connect to this machine.
+description: Install the Codey standalone server, start its background service, and sign in to your Codey server so Codey Desktop can connect to this machine.
 ---
 
 # Install and Connect Codey Server
 
-Use this skill to install the standalone Codey server (`codey`) on Linux, macOS, or Windows, start its background service, and link the machine to the user's `codeany.ai` account.
+Use this skill to install the standalone Codey server (`codey`) on Linux, macOS, or Windows, start its background service, and link the machine to the user's Codey server account.
 
 ## Supported Platforms
 
@@ -36,14 +36,14 @@ The official installers download the latest checksum-verified release and restar
 
 - **Linux / macOS**:
   ```sh
-  curl -fsSL 'https://cdn.codeany.ai/scripts/headless-codeany/install.sh' | sh
+  curl -fsSL '<server>/dl/install.sh' | CODEY_SITE_URL='<server>' sh
   ```
   - Installs to `~/.local/bin/codey` by default (`CODEY_INSTALL_DIR` overrides the directory).
   - If `~/.local/bin` is not in `PATH`, use `"$HOME/.local/bin/codey"` directly in the following commands, and let the user know how to add it to `PATH`.
 
 - **Windows (PowerShell)**:
   ```powershell
-  & ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri 'https://cdn.codeany.ai/scripts/headless-codeany/install.ps1')))
+  & ([scriptblock]::Create((Invoke-RestMethod -ErrorAction Stop -Uri '<server>/dl/install.ps1'))) -Server '<server>'
   ```
   - Installs to `%LOCALAPPDATA%\Codey\bin\codey.exe` by default (`CODEY_INSTALL_DIR` overrides it).
 

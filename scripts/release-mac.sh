@@ -2,11 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TEAM_ID=8PL52G56V9
-IDENTITY="Developer ID Application: ThinkAny, LLC ($TEAM_ID)"
+TEAM_ID=${CODEY_APPLE_TEAM_ID:-}
+IDENTITY=${CODEY_SIGNING_IDENTITY:-}
 KEY_ACCOUNT=ai.codey.desktop
-PUBLIC_KEY='zl76lYPXOn1h2cDWYbozH8TNVZBAw/IG5s+RDW3/21Q='
-CDN=https://cdn.codeany.ai
+PUBLIC_KEY=${CODEY_SPARKLE_PUBLIC_KEY:-}
+CDN=${CODEY_CDN:-}
 BUCKET=codey-desktop
 SPARKLE_VERSION=2.10.1
 SPARKLE_SHA=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
@@ -75,7 +75,9 @@ SWIFT
 package() {
     [ "$(uname -sm)" = 'Darwin arm64' ] || fail 'packaging requires an Apple Silicon Mac'
     [ ! -e "$DIST" ] || fail "package already exists at $DIST"
-    local notary_profile=${CODEY_NOTARY_PROFILE:-codey-thinkany}
+    local notary_profile=${CODEY_NOTARY_PROFILE:-codey-notary}
+    [ -n "$IDENTITY" ] || fail "CODEY_SIGNING_IDENTITY is required"
+    [ -n "$CDN" ] || fail "CODEY_CDN is required"
     /usr/bin/security find-identity -v -p codesigning | grep -F "\"$IDENTITY\"" >/dev/null || fail "missing $IDENTITY"
     ensure_sparkle
     sparkle_credentials

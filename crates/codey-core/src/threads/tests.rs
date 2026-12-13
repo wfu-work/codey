@@ -616,8 +616,31 @@ mod context_tests {
         });
         assert_eq!(
             ContextUsage::from_turn(&usage),
-            Some(ContextUsage { tokens: 2 + 27673 + 3867 + 218, window: Some(1_000_000) })
+            Some(ContextUsage { tokens: 2 + 27673 + 3867 + 218, window: Some(1_000_000), cache_ttl_secs: None })
         );
+    }
+
+    #[test]
+    fn claude_cache_ttl_detected_from_ephemeral_fields() {
+        let one_hour = json!({
+            "usage": {
+                "iterations": [{
+                    "cache_read_input_tokens": 210_000,
+                    "cache_creation": { "ephemeral_1h_input_tokens": 500 }
+                }]
+            }
+        });
+        assert_eq!(ContextUsage::from_turn(&one_hour).and_then(|c| c.cache_ttl_secs), Some(3600));
+
+        let five_min = json!({
+            "usage": {
+                "iterations": [{
+                    "cache_read_input_tokens": 210_000,
+                    "cache_creation": { "ephemeral_5m_input_tokens": 500 }
+                }]
+            }
+        });
+        assert_eq!(ContextUsage::from_turn(&five_min).and_then(|c| c.cache_ttl_secs), Some(300));
     }
 
     #[test]
@@ -633,32 +656,78 @@ mod context_tests {
     #[test]
     fn codex_and_acp_contexts() {
         let codex = json!({"total": {"totalTokens": 900_000}, "last": {"totalTokens": 52_000}, "modelContextWindow": 272_000});
-        assert_eq!(ContextUsage::from_turn(&codex), Some(ContextUsage { tokens: 52_000, window: Some(272_000) }));
+        assert_eq!(ContextUsage::from_turn(&codex), Some(ContextUsage { tokens: 52_000, window: Some(272_000), cache_ttl_secs: None }));
         let acp = json!({"sessionUpdate": "usage_update", "used": 8000, "size": 200_000});
-        assert_eq!(ContextUsage::from_turn(&acp), Some(ContextUsage { tokens: 8000, window: Some(200_000) }));
+        assert_eq!(ContextUsage::from_turn(&acp), Some(ContextUsage { tokens: 8000, window: Some(200_000), cache_ttl_secs: None }));
         assert_eq!(ContextUsage::from_turn(&json!({"usage": {"input_tokens": 5}})), None);
     }
 
     #[test]
     fn a_large_context_is_stale_once_the_cache_has_expired() {
         let mut thread = Thread::new(None, "claude".into(), "full".into());
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 250_000}]}}));
         let ended_at = thread.last_turn_at().unwrap();
         assert_eq!(thread.stale_large_context(ended_at + 60), None);
-        assert_eq!(thread.stale_large_context(ended_at + CACHE_TTL_SECS), Some(150_000));
+        assert_eq!(thread.stale_large_context(ended_at + CACHE_TTL_SECS), Some(250_000));
+
+        // Proactive compaction window is [expires - IDLE_COMPACTION_LEAD_SECS, expires).
+        let expires = ended_at + CACHE_TTL_SECS;
+        assert!(!thread.idle_compaction_due(expires - IDLE_COMPACTION_LEAD_SECS - 1));
+        assert!(thread.idle_compaction_due(expires - IDLE_COMPACTION_LEAD_SECS));
+        assert!(thread.idle_compaction_due(expires - 1));
+        assert!(!thread.idle_compaction_due(expires));
+
+        // 5-minute API key cache TTL is respected dynamically.
+        ended(&mut thread, json!({"usage": {"iterations": [{
+            "cache_read_input_tokens": 250_000,
+            "cache_creation": { "ephemeral_5m_input_tokens": 100 }
+        }]}}));
+        let ended_5m = thread.last_turn_at().unwrap();
+        assert_eq!(thread.stale_large_context(ended_5m + 299), None);
+        assert_eq!(thread.stale_large_context(ended_5m + 300), Some(250_000));
+        assert!(thread.idle_compaction_due(ended_5m + 180));
+
+        // Already compacted threads do not re-trigger compaction.
+        thread.items.push(ChatItem::User("/compact".into()));
+        assert_eq!(thread.stale_large_context(ended_5m + 400), None);
+        assert!(!thread.idle_compaction_due(ended_5m + 180));
+        thread.items.push(ChatItem::User("next question".into()));
 
         // A turn without usage keeps the last known size.
         ended(&mut thread, json!({}));
-        assert_eq!(thread.context.map(|c| c.tokens), Some(150_000));
+        assert_eq!(thread.context.map(|c| c.tokens), Some(250_000));
 
-        // Small contexts are not worth a warning.
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 20_000}]}}));
+        // Below 200k tokens is not compacted.
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
         assert_eq!(thread.stale_large_context(ended_at + 10 * CACHE_TTL_SECS), None);
 
         // Another agent's context is not this one's.
-        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 150_000}]}}));
+        ended(&mut thread, json!({"usage": {"iterations": [{"cache_read_input_tokens": 250_000}]}}));
         thread.switch("codex".into(), None, "Claude".into(), "Codex".into());
         assert_eq!(thread.context, None);
+    }
+
+    #[test]
+    fn manual_unarchive_exempts_until_next_message() {
+        let mut thread = Thread::new(None, "claude".into(), "full".into());
+        thread.mark_settled(true, 1000);
+        assert!(thread.settled);
+        assert_eq!(thread.settled_at, Some(1000));
+        assert!(!thread.auto_archive_exempt);
+
+        thread.mark_settled(false, 2000);
+        assert!(!thread.settled);
+        assert_eq!(thread.settled_at, None);
+        assert!(thread.auto_archive_exempt);
+
+        assert!(!thread.resume_from_message());
+        assert!(!thread.auto_archive_exempt);
+
+        thread.mark_settled(true, 3000);
+        assert!(thread.resume_from_message());
+        assert!(!thread.settled);
+        assert_eq!(thread.settled_at, None);
+        assert!(!thread.auto_archive_exempt);
     }
 }
 

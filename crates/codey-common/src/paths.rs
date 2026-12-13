@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-pub const DEFAULT_SERVER_CDN: &str = "https://cdn.codeany.ai";
+pub const DEFAULT_SERVER_CDN: &str = "";
 pub const DEFAULT_SITE_URL: &str = "http://127.0.0.1:8080";
 
 pub fn server_cdn() -> String {

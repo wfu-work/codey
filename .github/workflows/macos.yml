@@ -55,14 +55,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Sign and notarize
         env:
-          THINKANY_CERTIFICATE: ${{ secrets.THINKANY_CERTIFICATE }}
-          THINKANY_CERTIFICATE_PASSWORD: ${{ secrets.THINKANY_CERTIFICATE_PASSWORD }}
-          THINKANY_API_KEY: ${{ secrets.THINKANY_API_KEY }}
-          THINKANY_API_KEY_ID: ${{ secrets.THINKANY_API_KEY_ID }}
-          THINKANY_API_ISSUER: ${{ secrets.THINKANY_API_ISSUER }}
+          CODEY_APPLE_CERTIFICATE: ${{ secrets.CODEY_APPLE_CERTIFICATE }}
+          CODEY_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.CODEY_APPLE_CERTIFICATE_PASSWORD }}
+          CODEY_APPLE_API_KEY: ${{ secrets.CODEY_APPLE_API_KEY }}
+          CODEY_APPLE_API_KEY_ID: ${{ secrets.CODEY_APPLE_API_KEY_ID }}
+          CODEY_APPLE_API_ISSUER: ${{ secrets.CODEY_APPLE_API_ISSUER }}
+          CODEY_SIGNING_IDENTITY: ${{ secrets.CODEY_SIGNING_IDENTITY }}
           CODEY_SPARKLE_PRIVATE_KEY: ${{ secrets.CODEY_SPARKLE_PRIVATE_KEY }}
+          CODEY_SPARKLE_PUBLIC_KEY: ${{ secrets.CODEY_SPARKLE_PUBLIC_KEY }}
+          CODEY_CDN: ${{ secrets.CODEY_CDN }}
         run: |
-          for name in THINKANY_CERTIFICATE THINKANY_CERTIFICATE_PASSWORD THINKANY_API_KEY THINKANY_API_KEY_ID THINKANY_API_ISSUER CODEY_SPARKLE_PRIVATE_KEY; do
+          for name in CODEY_APPLE_CERTIFICATE CODEY_APPLE_CERTIFICATE_PASSWORD CODEY_APPLE_API_KEY CODEY_APPLE_API_KEY_ID CODEY_APPLE_API_ISSUER CODEY_SIGNING_IDENTITY CODEY_SPARKLE_PRIVATE_KEY CODEY_SPARKLE_PUBLIC_KEY CODEY_CDN; do
             if [[ -z "${!name}" ]]; then
               echo "::error::Missing macos-release secret $name"
               exit 1
@@ -74,8 +77,8 @@ jobs:
           keychain="$signing_dir/signing.keychain-db"
           trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$signing_dir"' EXIT
           keychain_password=$(openssl rand -hex 32)
-          printf '%s' "$THINKANY_CERTIFICATE" | base64 -D > "$signing_dir/developer-id.p12"
-          printf '%s\n' "$THINKANY_API_KEY" > "$signing_dir/AuthKey.p8"
+          printf '%s' "$CODEY_APPLE_CERTIFICATE" | base64 -D > "$signing_dir/developer-id.p12"
+          printf '%s\n' "$CODEY_APPLE_API_KEY" > "$signing_dir/AuthKey.p8"
           printf '%s' "$CODEY_SPARKLE_PRIVATE_KEY" > "$signing_dir/sparkle.key"
 
           security create-keychain -p "$keychain_password" "$keychain"
@@ -83,12 +86,12 @@ jobs:
           security unlock-keychain -p "$keychain_password" "$keychain"
           security list-keychains -d user -s "$keychain"
           security import "$signing_dir/developer-id.p12" -k "$keychain" \
-            -P "$THINKANY_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            -P "$CODEY_APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
-          xcrun notarytool store-credentials codey-thinkany --keychain "$keychain" \
-            --key "$signing_dir/AuthKey.p8" --key-id "$THINKANY_API_KEY_ID" --issuer "$THINKANY_API_ISSUER"
+          xcrun notarytool store-credentials codey-notary --keychain "$keychain" \
+            --key "$signing_dir/AuthKey.p8" --key-id "$CODEY_APPLE_API_KEY_ID" --issuer "$CODEY_APPLE_API_ISSUER"
           rm "$signing_dir/developer-id.p12" "$signing_dir/AuthKey.p8"
-          unset THINKANY_CERTIFICATE THINKANY_CERTIFICATE_PASSWORD THINKANY_API_KEY THINKANY_API_KEY_ID THINKANY_API_ISSUER CODEY_SPARKLE_PRIVATE_KEY
+          unset CODEY_APPLE_CERTIFICATE CODEY_APPLE_CERTIFICATE_PASSWORD CODEY_APPLE_API_KEY CODEY_APPLE_API_KEY_ID CODEY_APPLE_API_ISSUER CODEY_SPARKLE_PRIVATE_KEY
 
           umask 022
           CODEY_NOTARY_KEYCHAIN="$keychain" CODEY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package

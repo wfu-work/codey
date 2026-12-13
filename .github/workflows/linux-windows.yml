@@ -1,8 +1,8 @@
 # Builds and packages Codey for Linux and Windows. macOS uses macos.yml.
 # Packages are uploaded as workflow
 # artifacts; on a v* tag they are also attached to that tag's GitHub Release
-# and published on the CDN, where codeany.ai reads the latest version from
-# releases/desktop/latest.json.
+# and published on the optional CDN (when CODEY_CDN is configured), where the
+# desktop updater reads releases/desktop/latest.json.
 name: Linux & Windows
 
 on:
@@ -110,14 +110,15 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CODEY_CDN: ${{ secrets.CODEY_CDN }}
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
           BUCKET=codey-desktop
-          CDN=https://cdn.codeany.ai
-          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
-            echo "::warning::No Cloudflare secrets: the packages are on the GitHub Release only"
+          CDN="${CODEY_CDN%/}"
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" || -z "$CDN" ]]; then
+            echo "::warning::No CDN/Cloudflare secrets: the packages are on the GitHub Release only"
             exit 0
           fi
           wrangler=(npx --yes wrangler@4.154.0)
@@ -133,7 +134,7 @@ jobs:
             curl -fsSI --retry 3 "$CDN/releases/$VERSION/$file" >/dev/null
           done
 
-          # What codeany.ai offers for download. A rerun of an older tag must
+          # Latest desktop version published on the CDN. A rerun of an older tag must
           # not move it back.
           live=$(curl -fsS -H 'Cache-Control: no-cache' "$CDN/releases/desktop/latest.json" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["windows"]["version"])' 2>/dev/null || true)

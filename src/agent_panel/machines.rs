@@ -425,7 +425,7 @@ impl AgentPanel {
                 } else if self.group_follow
                     && self.s().thread(*id).and_then(|member| member.member_of).is_some_and(|chat| self.active == Some(chat))
                 {
-                    self.group_scroll.scroll_to_bottom();
+                    self.group_list.scroll_to_end();
                 }
             }
             HubEvent::ThreadRemoved(id) => {

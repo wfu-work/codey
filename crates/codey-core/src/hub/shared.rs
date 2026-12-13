@@ -39,6 +39,7 @@ impl Shared {
             foreign_prompts: HashMap::new(),
             remote: state::RemoteState::new(),
             bot_runtime: state::BotRuntimeState::new(),
+            idle_compacted_turn: HashMap::new(),
         }
     }
 

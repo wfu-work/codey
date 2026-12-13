@@ -117,6 +117,14 @@ pub fn backend_for(machine: Option<&str>, service: &'static str) -> Arc<Backend>
 /// Open a service from the engine or its desktop client. The engine owns
 /// the remote credentials, account connection, pairing and SSH tunnels.
 pub async fn open(machine: Option<&str>, service: &str) -> Result<crate::remote::Ws> {
+    // Local persistent terminals connect directly to the standalone `pty-daemon`
+    // so desktop restarts and `codey serve` upgrades never drop live shells.
+    if machine.is_none() && service == crate::pty_host::SERVICE && cfg!(unix) {
+        let (ws, _) = tokio_tungstenite::connect_async(crate::pty_host::server_url().await?)
+            .await
+            .context("connect to the Codey terminal daemon")?;
+        return Ok(Box::new(ws));
+    }
     #[cfg(feature = "app")]
     if crate::desktop_core::is_client() {
         let params = json!({ "machine": machine, "service": service });
@@ -495,6 +503,18 @@ impl Backend {
         self.send(
             "session.approve",
             json!({ "session_id": session_id, "request_id": request_id, "decision": decision }),
+        );
+    }
+
+    pub fn answer_question(
+        &self,
+        session_id: String,
+        request_id: String,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) {
+        self.send(
+            "session.answer",
+            json!({ "session_id": session_id, "request_id": request_id, "answers": answers }),
         );
     }
 

@@ -209,6 +209,36 @@ pub fn content_hash(items: &[ChatItem]) -> u64 {
                 }
                 hash_optional_text(&mut hash, decision.as_deref());
             }
+            ChatItem::Question { request_id, questions, answers, resolved_by } => {
+                hash_bytes(&mut hash, &[9]);
+                hash_text(&mut hash, request_id);
+                hash_number(&mut hash, questions.len());
+                for q in questions {
+                    hash_text(&mut hash, &q.id);
+                    hash_text(&mut hash, &q.prompt);
+                    hash_number(&mut hash, q.options.len());
+                    for opt in &q.options {
+                        hash_text(&mut hash, &opt.label);
+                    }
+                }
+                if let Some(map) = answers {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    hash_number(&mut hash, keys.len());
+                    for k in keys {
+                        hash_text(&mut hash, k);
+                        if let Some(vals) = map.get(k) {
+                            hash_number(&mut hash, vals.len());
+                            for v in vals {
+                                hash_text(&mut hash, v);
+                            }
+                        }
+                    }
+                } else {
+                    hash_bytes(&mut hash, &[0]);
+                }
+                hash_optional_text(&mut hash, resolved_by.as_deref());
+            }
             ChatItem::Plan(entries) => {
                 hash_bytes(&mut hash, &[6]);
                 hash_number(&mut hash, entries.len());
@@ -251,6 +281,7 @@ pub fn wire_content_hash(items: &[ChatItem]) -> u64 {
             ChatItem::Error(_) => (4, crate::threads::item_weight(item)),
             ChatItem::Tool { .. } => (5, crate::threads::item_weight(item)),
             ChatItem::Approval { .. } => (6, crate::threads::item_weight(item)),
+            ChatItem::Question { .. } => (9, crate::threads::item_weight(item)),
             ChatItem::Plan(_) => (7, crate::threads::item_weight(item)),
             ChatItem::Handoff { .. } => (8, crate::threads::item_weight(item)),
         };
@@ -625,7 +656,7 @@ pub async fn server_url() -> Result<String> {
                             "/pty" => {
                                 route_flag.store(ROUTE_PTY, std::sync::atomic::Ordering::Relaxed);
                                 resp.headers_mut().insert(
-                                    "x-codeany-service",
+                                    "x-codey-service",
                                     tokio_tungstenite::tungstenite::http::HeaderValue::from_static("pty"),
                                 );
                             }
@@ -641,7 +672,7 @@ pub async fn server_url() -> Result<String> {
                 if let Ok(ws) = tokio_tungstenite::accept_hdr_async(socket, check).await {
                     match route.load(std::sync::atomic::Ordering::Relaxed) {
                         ROUTE_BROWSER => crate::browser_host::serve(ws).await,
-                        ROUTE_PTY => crate::pty_host::serve(ws).await,
+                        ROUTE_PTY => crate::pty_host::proxy_or_serve(ws).await,
                         _ => serve(ws).await,
                     }
                 }
@@ -715,24 +746,31 @@ pub async fn answer(method: String, params: Value) -> Result<Value> {
     } else if method == "terminal.sessions.watch" {
         let since = params["since"].as_u64().unwrap_or(0);
         let timeout_ms = params["timeout_ms"].as_u64().unwrap_or(15_000).clamp(100, 30_000);
-        let mut rx = crate::pty_host::subscribe_mux_revision();
-        let mut rev = *rx.borrow_and_update();
-        if since != 0 && rev == since {
-            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), rx.changed()).await;
-            rev = *rx.borrow_and_update();
-            if rev != since {
-                // Coalesce bursty terminal OSC/title updates.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                rev = *rx.borrow_and_update();
-            }
-        }
-        let changed = since == 0 || rev != since;
-        let sessions = if changed {
-            Some(crate::pty_host::list_mux_sessions())
-        } else {
-            None
-        };
+        let (rev, changed, sessions) =
+            crate::pty_host::watch_mux_sessions_remote(since, timeout_ms).await;
         Ok(json!({ "revision": rev, "changed": changed, "sessions": sessions }))
+    } else if method == "terminal.sessions" {
+        let (sessions, revision) = crate::pty_host::list_mux_sessions_with_revision_remote().await;
+        Ok(json!({ "sessions": sessions, "revision": revision }))
+    } else if method == "terminal.send" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let text = params["text"].as_str().unwrap_or("");
+        let enter = params["enter"].as_bool().unwrap_or(true);
+        crate::pty_host::send_mux_input_remote(id, text, enter).await?;
+        Ok(json!({ "ok": true }))
+    } else if method == "terminal.read" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let lines = params["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
+        let raw = params["raw"].as_bool().unwrap_or(false);
+        let (text, meta) = crate::pty_host::read_mux_output_remote(id, lines, raw).await?;
+        Ok(json!({ "text": text, "meta": meta }))
+    } else if method == "terminal.status" {
+        let meta = crate::pty_host::set_mux_status_remote(&params).await?;
+        Ok(json!({ "ok": true, "meta": meta }))
+    } else if method == "terminal.kill" {
+        let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
+        let killed = crate::pty_host::kill_mux_session_remote(id).await;
+        Ok(json!({ "ok": true, "killed": killed }))
     } else if method.starts_with("git.") || method.starts_with("terminal.") || method == "threads.delete" {
         tokio::task::spawn_blocking(move || handle(&method, params))
             .await
@@ -891,12 +929,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             std::fs::create_dir_all(&dir)?;
             Ok(json!({ "path": dir }))
         }
-        // ---- Headless persistent terminal multiplexer & layout sync ---------
-        "terminal.sessions" => {
-            let sessions = crate::pty_host::list_mux_sessions();
-            let revision = crate::pty_host::mux_revision();
-            Ok(json!({ "sessions": sessions, "revision": revision }))
-        }
+        // ---- Headless persistent terminal layout sync -----------------------
         "terminal.layout.get" => {
             let ws_id = params["workspace"].as_str();
             let store = crate::terminal_model::TerminalWorkspaceStore::load();
@@ -913,29 +946,6 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             *store.workspace_mut(ws_id) = layout;
             store.save();
             Ok(json!({ "ok": true }))
-        }
-        "terminal.send" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let text = params["text"].as_str().unwrap_or("");
-            let enter = params["enter"].as_bool().unwrap_or(true);
-            crate::pty_host::send_mux_input(id, text, enter)?;
-            Ok(json!({ "ok": true }))
-        }
-        "terminal.read" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let lines = params["lines"].as_u64().unwrap_or(80).clamp(1, 2000) as usize;
-            let raw = params["raw"].as_bool().unwrap_or(false);
-            let (text, meta) = crate::pty_host::read_mux_output(id, lines, raw)?;
-            Ok(json!({ "text": text, "meta": meta }))
-        }
-        "terminal.status" => {
-            let meta = crate::pty_host::set_mux_status(&params)?;
-            Ok(json!({ "ok": true, "meta": meta }))
-        }
-        "terminal.kill" => {
-            let id = params["id"].as_str().ok_or_else(|| anyhow!("id is required"))?;
-            let killed = crate::pty_host::kill_mux_session(id);
-            Ok(json!({ "ok": true, "killed": killed }))
         }
         other => Err(anyhow!("unknown method '{other}'")),
     }
@@ -1215,7 +1225,7 @@ mod tests {
             let pty_url = sync_url.replace("/sync?", "/pty?");
             let (mut ws, resp) = tokio_tungstenite::connect_async(&pty_url).await.unwrap();
             assert_eq!(
-                resp.headers().get("x-codeany-service").and_then(|v| v.to_str().ok()),
+                resp.headers().get("x-codey-service").and_then(|v| v.to_str().ok()),
                 Some("pty")
             );
             ws.send(Message::Text(json!({ "list": true }).to_string().into())).await.unwrap();

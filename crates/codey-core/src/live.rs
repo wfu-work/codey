@@ -487,6 +487,7 @@ pub fn serves(method: &str) -> bool {
             | "threads.retry"
             | "threads.stop"
             | "threads.answer"
+            | "threads.answer_question"
             | "threads.patch"
             | "bots.create"
             | "bots.edit_profile"

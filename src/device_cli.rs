@@ -10,10 +10,20 @@ use gpui_kit::*;
 use crate::i18n::{t, tf};
 
 #[cfg(feature = "app")]
-/// Listen for the command; call once the app runs. `open_window` shows a
-/// window when Codey is started again.
-pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
-    let Some((mut asks, mut windows)) = start_window_listener() else { return };
+pub type Listener = (
+    futures::channel::mpsc::UnboundedReceiver<Ask>,
+    futures::channel::mpsc::UnboundedReceiver<WindowAction>,
+);
+
+#[cfg(feature = "app")]
+/// Attach the desktop window listener (`window.json`) to the GPUI app;
+/// `open_window` shows a window when Codey is started again.
+pub fn attach(
+    cx: &mut App,
+    listener: Option<Listener>,
+    open_window: impl Fn(&mut App) + 'static,
+) {
+    let Some((mut asks, mut windows)) = listener else { return };
     cx.spawn(async move |cx| {
         while let Some(ask) = asks.next().await {
             cx.update(|cx| authorize(ask, cx));
@@ -24,7 +34,11 @@ pub fn start(cx: &mut App, open_window: impl Fn(&mut App) + 'static) {
         while let Some(action) = windows.next().await {
             cx.update(|cx| match action {
                 WindowAction::Show => open_window(cx),
-                WindowAction::Close => { crate::hub::quitting(); cx.quit(); }
+                WindowAction::Close => {
+                    stop_desktop_listener();
+                    crate::hub::quitting();
+                    cx.quit();
+                }
             });
         }
     })

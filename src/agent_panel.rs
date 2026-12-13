@@ -3,6 +3,7 @@
 use crate::style::AppButtonStyle as _;
 
 mod bots_ui;
+mod choice_card;
 mod composer;
 mod conversation;
 mod machines;
@@ -279,10 +280,17 @@ pub struct AgentPanel {
     picker: Entity<ModelPicker>,
     picker_open: bool,
     overview_picker_open: bool,
+    /// Open composer popovers/dropdowns that could overlap a side-panel native WebView.
+    open_composer_menus: HashSet<&'static str>,
+    /// Interactive choice/question card drafts keyed by `(thread_id, item_ix)`.
+    choice_card_drafts: HashMap<(u64, usize), choice_card::ChoiceCardDraft>,
+    /// Monotonic revision bumped whenever a choice card's selection/custom input changes.
+    choice_card_rev: u64,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
-    /// Threads whose expired-cache warning was set aside.
-    stale_dismissed: HashSet<u64>,
+    /// Threads where the user opted to keep full history instead of compacting
+    /// before the next send after prompt cache expiry.
+    keep_full_history: HashSet<u64>,
     sidebar_tab: SidebarTab,
     /// Sidebar sections collapsed while using the unified List layout.
     collapsed_sections: HashSet<SidebarTab>,
@@ -307,6 +315,10 @@ pub struct AgentPanel {
     /// The answer last copied, to show a check.
     copied: Option<(u64, usize)>,
     composer: Entity<TextareaState>,
+    composer_view: Entity<crate::panel_views::ComposerView>,
+    composer_has_text: bool,
+    composer_is_artifacts: bool,
+    composer_mention_active: bool,
     /// The highlighted mention suggestion, if enabled for the current edit.
     mention_selection: Option<usize>,
     /// Whether `composer` is configured to start at a single row (for bot chats).
@@ -346,10 +358,12 @@ pub struct AgentPanel {
     bot_dialog: Option<(Entity<crate::bot_dialog::BotDialog>, Subscription)>,
     /// The dialog starting or editing a group chat, while it is up.
     group_dialog: Option<(Entity<crate::bot_dialog::GroupDialog>, Subscription)>,
-    /// The group chat shown: its scroll, the (group, messages, bots at
-    /// work) it last showed, and whether it keeps to the newest message.
-    group_scroll: ScrollHandle,
-    group_shown: Option<(u64, usize, usize)>,
+    /// The bot/group chat transcript, virtualized with `ListState` so only rows
+    /// in view (and a margin) are built and laid out.
+    group_list: ListState,
+    group_thread: Option<u64>,
+    group_rows: Vec<bots_ui::GroupChatRow>,
+    group_sigs: Vec<u64>,
     group_follow: bool,
     collapsed_peer_cards: HashSet<String>,
     /// Cached default workspace directory for `(machine, bot_id)` on remote devices.
@@ -384,6 +398,10 @@ impl AgentPanel {
         let project_picker = cx.new(|cx| ProjectPicker::new(window, cx));
         let project_filter = cx.new(|cx| ProjectFilter::new(window, cx));
         let workspace_menu = cx.new(|cx| WorkspaceMenu::new(window, cx));
+        let composer_view = {
+            let panel = cx.entity();
+            cx.new(|cx| crate::panel_views::ComposerView::new(&panel, cx))
+        };
         let mut subscriptions = vec![
             cx.subscribe_in(&workspace_menu, window, Self::on_workspace_menu),
             cx.subscribe(&project_filter, |this, _, event: &ProjectFilterEvent, cx| {
@@ -416,33 +434,105 @@ impl AgentPanel {
                 |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                        // Re-render so the send button follows whether there is text.
+                        // Only redraw the isolated composer view when its chrome
+                        // state actually changes (empty/non-empty send button,
+                        // bot single/multi-line expansion, or group `@mention`).
                         InputEvent::Change => {
-                            let group_chat = this.active_thread().is_some_and(|t| t.is_group_chat());
-                            this.mention_selection = group_chat.then_some(0);
-                            cx.notify();
+                            let (has_text, is_artifacts, mention_active, expand_changed) = {
+                                let input = this.composer.read(cx);
+                                let text = input.value();
+                                let has_text = !text.trim().is_empty();
+                                let is_artifacts = this.is_artifacts_command(&text);
+                                let group_chat = this.active_thread().is_some_and(|t| t.is_group_chat());
+                                let mention_active = group_chat
+                                    && input.selected_range() == (input.cursor()..input.cursor())
+                                    && bots_ui::has_mention_query(&text, input.cursor());
+                                let expand_changed = this.composer_single_line
+                                    && this.bot_composer_expanded != this.compute_bot_composer_expanded(&text, cx);
+                                (has_text, is_artifacts, mention_active, expand_changed)
+                            };
+                            let mut dirty = false;
+                            if has_text != this.composer_has_text {
+                                this.composer_has_text = has_text;
+                                dirty = true;
+                            }
+                            if is_artifacts != this.composer_is_artifacts {
+                                this.composer_is_artifacts = is_artifacts;
+                                dirty = true;
+                            }
+                            if mention_active {
+                                this.mention_selection = Some(0);
+                                this.composer_mention_active = true;
+                                dirty = true;
+                            } else if this.composer_mention_active || this.mention_selection.is_some() {
+                                this.mention_selection = None;
+                                this.composer_mention_active = false;
+                                dirty = true;
+                            }
+                            if expand_changed {
+                                dirty = true;
+                            }
+                            if dirty {
+                                this.notify_composer(cx);
+                            }
                         }
-                        InputEvent::Blur if this.mention_selection.take().is_some() => cx.notify(),
+                        InputEvent::Blur => {
+                            let had_mention = this.mention_selection.take().is_some()
+                                || std::mem::take(&mut this.composer_mention_active);
+                            if had_mention {
+                                this.notify_composer(cx);
+                            }
+                        }
                         _ => {}
                     }
                 },
             ),
             cx.observe(&composer, {
                 let mut last_selection = 0..0;
+                let mut last_wrap_rows = 1usize;
                 move |this, composer, cx| {
-                    let selection = composer.read(cx).selected_range();
+                    let (selection, wrap_rows, text_for_expand) = {
+                        let input = composer.read(cx);
+                        let selection = input.selected_range();
+                        let wrap_rows = input.display_map().wrap_row_count();
+                        let text_for_expand = (this.composer_single_line && wrap_rows != last_wrap_rows)
+                            .then(|| input.value());
+                        (selection, wrap_rows, text_for_expand)
+                    };
+                    let mut dirty = false;
                     if selection != last_selection {
                         last_selection = selection;
                         if this.mention_selection.is_some() {
-                            cx.notify();
+                            dirty = true;
                         }
+                    }
+                    if wrap_rows != last_wrap_rows {
+                        last_wrap_rows = wrap_rows;
+                        if let Some(text) = text_for_expand
+                            && this.bot_composer_expanded != this.compute_bot_composer_expanded(&text, cx)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        this.notify_composer(cx);
                     }
                 }
             }),
             cx.subscribe_in(&picker, window, Self::on_picker_event),
             cx.subscribe_in(&project_picker, window, Self::on_project_picker),
             // Model names and efforts arrive as the picker loads them.
-            cx.observe(&picker, |_, _, cx| cx.notify()),
+            // Ignore search/hover redraws inside the picker popup.
+            cx.observe(&picker, {
+                let mut last_rev = 0u64;
+                move |_, picker, cx| {
+                    let rev = picker.read(cx).models_rev();
+                    if rev != last_rev {
+                        last_rev = rev;
+                        cx.notify();
+                    }
+                }
+            }),
         ];
 
         // Detecting agents starts agl and probes every CLI's version.
@@ -477,6 +567,22 @@ impl AgentPanel {
         }
         // Rows well above and below the view stay laid out, so a fast
         // scroll rarely shows a row being measured.
+        let group_list = ListState::new(0, ListAlignment::Top, px(1200.));
+        group_list.set_follow_mode(FollowMode::Tail);
+        {
+            let panel = cx.weak_entity();
+            group_list.set_scroll_handler(move |event, _, cx| {
+                let following = event.is_following_tail;
+                panel
+                    .update(cx, |this, cx| {
+                        if this.group_follow != following {
+                            this.group_follow = following;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
+        }
         let chat_list = ListState::new(0, ListAlignment::Top, px(1200.));
         chat_list.set_follow_mode(FollowMode::Tail);
         {
@@ -538,8 +644,11 @@ impl AgentPanel {
             picker,
             picker_open: false,
             overview_picker_open: false,
+            open_composer_menus: HashSet::new(),
+            choice_card_drafts: HashMap::new(),
+            choice_card_rev: 0,
             closed_tabs: Vec::new(),
-            stale_dismissed: HashSet::new(),
+            keep_full_history: HashSet::new(),
             sidebar_tab,
             collapsed_sections: HashSet::new(),
             archived_expanded: false,
@@ -559,6 +668,10 @@ impl AgentPanel {
             worked: HashSet::new(),
             copied: None,
             composer,
+            composer_view,
+            composer_has_text: false,
+            composer_is_artifacts: false,
+            composer_mention_active: false,
             mention_selection: None,
             composer_single_line: false,
             bot_composer_expanded: false,
@@ -579,8 +692,10 @@ impl AgentPanel {
             rail_fits: false,
             bot_dialog: None,
             group_dialog: None,
-            group_scroll: ScrollHandle::new(),
-            group_shown: None,
+            group_list,
+            group_thread: None,
+            group_rows: Vec::new(),
+            group_sigs: Vec::new(),
             group_follow: true,
             collapsed_peer_cards: HashSet::new(),
             remote_bot_workspaces: RefCell::new(HashMap::new()),
@@ -1022,11 +1137,59 @@ impl AgentPanel {
         if self.follow {
             self.chat_list.scroll_to_end();
         }
+        if self.group_follow {
+            self.group_list.scroll_to_end();
+        }
     }
 
     /// Measure every transcript row again (the theme or text size changed).
     pub fn remeasure_chat(&self) {
         self.chat_list.remeasure();
+        self.group_list.remeasure();
+    }
+
+    pub(super) fn notify_composer(&self, cx: &mut Context<Self>) {
+        self.composer_view.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(crate) fn render_active_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_id = self
+            .active_thread()
+            .filter(|t| {
+                t.group.is_some()
+                    || !t.items.is_empty()
+                    || self.s().pending_prompts.contains_key(&t.id)
+            })
+            .map(|t| t.id);
+        let (is_bot_composer, placeholder_name) = active_id
+            .and_then(|id| {
+                let s = self.s();
+                let t = s.thread(id)?;
+                let is_bot = t.is_bot_chat() || t.is_group_chat();
+                let name = is_bot
+                    .then(|| {
+                        t.bot
+                            .as_deref()
+                            .and_then(|bid| s.store.bot(bid).map(|b| b.name.clone()))
+                            .or_else(|| {
+                                let title = display_title(&t.title);
+                                (!title.is_empty()).then_some(title)
+                            })
+                    })
+                    .flatten();
+                Some((is_bot, name))
+            })
+            .unwrap_or((false, None));
+        self.sync_composer_for_mode(placeholder_name, is_bot_composer, window, cx);
+        let composer_text = self.composer.read(cx).value();
+        self.composer_has_text = !composer_text.trim().is_empty();
+        self.composer_is_artifacts = self.is_artifacts_command(&composer_text);
+        if is_bot_composer {
+            self.update_bot_composer_expanded(&composer_text, cx);
+        }
+        let s = self.s();
+        let thread = active_id.and_then(|id| s.thread(id));
+        self.render_composer(thread, window, cx)
     }
 
     fn delete_thread(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1179,6 +1342,44 @@ impl AgentPanel {
         .detach();
     }
 
+    fn set_composer_menu_open(&mut self, id: &'static str, open: bool, cx: &mut Context<Self>) {
+        let changed = if open {
+            self.open_composer_menus.insert(id)
+        } else {
+            self.open_composer_menus.remove(id)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Whether a floating popover or dropdown in the conversation pane is open
+    /// and could overlap a native WebView in the side panel.
+    pub(crate) fn has_webview_overlay(&self, cx: &App) -> bool {
+        let thread = self.active_thread();
+        let group = thread.as_deref().filter(|t| t.is_group_chat());
+        let picked_bot = thread.is_none().then(|| self.active_picked_bot()).flatten();
+        let is_bot_composer = thread.as_deref().is_some_and(|t| t.is_bot_chat() || t.is_group_chat());
+        let show_agent_controls = !is_bot_composer && picked_bot.is_none();
+        let group_busy = group.is_some_and(|t| !self.hub.read(cx).group_busy(t.id).is_empty());
+        let running = group_busy || thread.as_deref().is_some_and(|t| self.s().running.contains(&t.id));
+        let choosing = thread.is_none();
+        let (agent, _, _) = self.composer_selection(thread.as_deref());
+        let model_picker_open = self.picker_open
+            && show_agent_controls
+            && !running
+            && matches!(&self.agents, Some(Ok(_)))
+            && agent.is_some();
+        let project_picker_open = self.project_picker_open && choosing;
+        let menu_open = self.open_composer_menus.iter().any(|&id| match id {
+            "agents-error" => show_agent_controls && matches!(&self.agents, Some(Err(_))),
+            "access-picker" => show_agent_controls,
+            "workspace-picker" | "branch-picker" => choosing && picked_bot.is_none() && self.project_target(None).is_some(),
+            _ => true,
+        });
+        model_picker_open || project_picker_open || menu_open
+    }
+
     fn attach_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             self.remote_attachments.remove(&path);
@@ -1308,10 +1509,16 @@ impl AgentPanel {
             .iter()
             .filter_map(|p| self.remote_attachments.get(p).map(|m| (p.clone(), m.clone())))
             .collect();
+        let compact_first = !text.trim().eq_ignore_ascii_case("/compact")
+            && !self.keep_full_history.contains(&id)
+            && self.s().thread(id).is_some_and(|t| {
+                self.resume_compaction_tokens(t, self.s().is_busy(id)).is_some()
+            });
         let message = UserMessage {
             text,
             images: self.attachments.clone(),
             attachment_machines,
+            compact_first,
             ..Default::default()
         };
         let group = self.s().thread(id).is_some_and(|t| t.group.is_some());
@@ -1321,10 +1528,28 @@ impl AgentPanel {
             self.hub.update(cx, |hub, cx| hub.enqueue(id, message, cx))
         };
         if !sent { return; }
+        self.keep_full_history.remove(&id);
+        if let Some(mut thread) = self.thread_mut(id) {
+            thread.resume_from_message();
+        }
         self.attachments.clear();
         self.remote_attachments.clear();
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
+        self.follow = true;
+        self.chat_list.set_follow_mode(FollowMode::Tail);
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(super) fn resume_thread_after_card(&mut self, thread_id: u64, reply: String, cx: &mut Context<Self>) {
+        let message = UserMessage::from(reply);
+        let group = self.s().thread(thread_id).is_some_and(|t| t.group.is_some());
+        if group {
+            self.send_to_group(thread_id, message, cx);
+        } else {
+            self.hub.update(cx, |hub, cx| hub.enqueue(thread_id, message, cx));
+        }
         self.follow = true;
         self.chat_list.set_follow_mode(FollowMode::Tail);
         cx.notify();

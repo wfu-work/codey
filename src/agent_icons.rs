@@ -1,4 +1,4 @@
-//! Agent logos, embedded in the binary (from douchat's icon set).
+//! Agent logos, embedded in the binary.
 
 use std::{
     collections::HashMap,
@@ -25,7 +25,7 @@ const LOGOS: &[(&str, &[u8], ImageFormat)] = &[
     ("opencode", include_bytes!("../assets/agents/opencode.svg"), ImageFormat::Svg),
 ];
 
-/// White marks that need a dark tile to be seen, as in douchat.
+/// White marks that need a dark tile to be seen.
 const ON_DARK: &[&str] = &["cursor", "droid", "grok", "kilocode", "opencode"];
 
 /// An agent's logo: ours, else the one agl ships for it (agl 0.3.19 has a

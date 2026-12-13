@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
-use super::{Extension, Host, Manifest, Surface, SurfaceContext, SurfaceView, empty_state};
+use super::{Extension, Host, Manifest, Request, Surface, SurfaceContext, SurfaceView, empty_state};
 use crate::i18n::tf;
-use crate::terminal::TerminalView;
+use crate::terminal::{TerminalOpenUrl, TerminalView};
 
 pub struct TerminalExt {
     manifest: Manifest,
@@ -35,9 +35,9 @@ impl Extension for TerminalExt {
         true
     }
 
-    fn build(&self, ctx: &SurfaceContext, _host: Host, _window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
+    fn build(&self, ctx: &SurfaceContext, host: Host, window: &mut Window, cx: &mut App) -> Box<dyn Surface> {
         Box::new(cx.new(|cx| {
-            TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, cx)
+            TerminalSurface::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, Some(host), window, cx)
         }))
     }
 }
@@ -49,6 +49,8 @@ pub struct TerminalSurface {
     bot: Option<String>,
     thread: Option<u64>,
     terminal: Result<Entity<TerminalView>, String>,
+    host: Option<Host>,
+    _link_sub: Option<Subscription>,
     /// It runs a command (an agent's CLI): it stays as it is when the
     /// workspace moves to another project.
     pinned: bool,
@@ -56,7 +58,41 @@ pub struct TerminalSurface {
 
 impl TerminalSurface {
     pub(crate) fn from_session(terminal: Entity<TerminalView>) -> Self {
-        Self { machine: None, cwd: None, bot: None, thread: None, terminal: Ok(terminal), pinned: true }
+        Self {
+            machine: None,
+            cwd: None,
+            bot: None,
+            thread: None,
+            terminal: Ok(terminal),
+            host: None,
+            _link_sub: None,
+            pinned: true,
+        }
+    }
+
+    pub(crate) fn set_host(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.host = Some(host);
+        self._link_sub = Self::subscribe_links(&self.terminal, self.host.as_ref(), window, cx);
+    }
+
+    fn subscribe_links(
+        terminal: &Result<Entity<TerminalView>, String>,
+        host: Option<&Host>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Subscription> {
+        let terminal = terminal.as_ref().ok()?;
+        let host = host?.clone();
+        Some(cx.subscribe_in(terminal, window, move |_, _, event: &TerminalOpenUrl, window, cx| {
+            host.request(
+                Request::OpenUrlOn {
+                    machine: event.machine.clone(),
+                    url: event.url.clone(),
+                },
+                window,
+                cx,
+            );
+        }))
     }
 
     fn new(
@@ -64,10 +100,13 @@ impl TerminalSurface {
         cwd: Option<PathBuf>,
         bot: Option<String>,
         thread: Option<u64>,
+        host: Option<Host>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let terminal = Self::shell(machine.clone(), cwd.clone(), bot.clone(), thread, cx);
-        Self { machine, cwd, bot, thread, terminal, pinned: false }
+        let link_sub = Self::subscribe_links(&terminal, host.as_ref(), window, cx);
+        Self { machine, cwd, bot, thread, terminal, host, _link_sub: link_sub, pinned: false }
     }
 
     fn session_id(machine: Option<&str>, cwd: Option<&PathBuf>, bot: Option<&str>) -> String {
@@ -143,7 +182,7 @@ impl SurfaceView for TerminalSurface {
             && (ctx.project != self.cwd || ctx.machine != self.machine || ctx.bot != self.bot || ctx.thread != self.thread)
         {
             let focused = self.terminal.as_ref().is_ok_and(|terminal| terminal.read(cx).focus_handle(cx).is_focused(window));
-            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, cx);
+            *self = Self::new(ctx.machine.clone(), ctx.project.clone(), ctx.bot.clone(), ctx.thread, self.host.clone(), window, cx);
             if focused {
                 self.focus(window, cx);
             }
@@ -175,6 +214,7 @@ impl SurfaceView for TerminalSurface {
         };
         terminal.update(cx, |terminal, _| terminal.run_command(command));
         self.terminal = Ok(terminal);
+        self._link_sub = Self::subscribe_links(&self.terminal, self.host.as_ref(), window, cx);
         self.cwd = cwd;
         self.pinned = true;
         self.focus(window, cx);

@@ -11,8 +11,7 @@
 AppId={{6F4C2E8B-4D1A-4E8B-9C55-2B7A1D0C0DE1}
 AppName=Codey
 AppVersion={#Version}
-AppPublisher=ThinkAny, LLC
-AppPublisherURL=https://codeany.ai
+AppPublisher=Codey
 DefaultDirName={autopf}\Codey
 DefaultGroupName=Codey
 DisableProgramGroupPage=yes

@@ -6,9 +6,22 @@ impl Workspace {
     pub(super) fn render_chat_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         const RADIUS: Pixels = px(8.);
         const RULE_HEIGHT: Pixels = px(14.);
+        const TAB_MAX_WIDTH: Pixels = px(220.);
+        const TAB_MIN_WIDTH: Pixels = px(120.);
         let theme = cx.theme().clone();
         let (tabs, active) = self.agent_panel.read(cx).tab_items();
         let count = tabs.len();
+        if count > 0 {
+            let key = (count, active);
+            if self.last_chat_tab.get() != Some(key) {
+                self.last_chat_tab.set(Some(key));
+                if active == 0 {
+                    self.chat_tabs_scroll.set_offset(point(px(0.), px(0.)));
+                } else {
+                    self.chat_tabs_scroll.scroll_to_item(active);
+                }
+            }
+        }
         let closable = count > 1 || self.agent_panel.read(cx).has_open_thread();
         let icon_size = crate::style::size::icon_pixels(cx);
         // Paint only the curve so the strip or adjacent hover shows through.
@@ -39,15 +52,25 @@ impl Workspace {
                 )
         };
         div()
-            .id("chat-tabs")
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .flex()
             .items_end()
             // Leave a gap between the sidebar divider and the active tab's foot.
-            .pl(RADIUS + layout::SPACE_2)
-            .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
+            .pl(layout::SPACE_2)
+            .child(
+                div()
+                    .id("chat-tabs")
+                    .min_w_0()
+                    .h_full()
+                    .px(RADIUS)
+                    .flex()
+                    .items_end()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.chat_tabs_scroll)
+                    .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
                 let selected = ix == active;
                 // Rules split two inactive tabs; none touches the active one.
                 let rule = ix + 1 < count && !selected && ix + 1 != active;
@@ -103,10 +126,10 @@ impl Workspace {
                     .id(("chat-tab", ix))
                     .group("chat-tab")
                     .relative()
-                    // Full width until crowded, then all shrink alike.
-                    .w(px(220.))
+                    // Full width until crowded, shrink down to a readable minimum, then scroll horizontally.
+                    .w(TAB_MAX_WIDTH)
                     .flex_shrink(1.)
-                    .min_w(px(56.))
+                    .min_w(TAB_MIN_WIDTH)
                     .h_full()
                     .pl_3()
                     .pr_1p5()
@@ -151,6 +174,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .text_ellipsis()
                             .whitespace_nowrap()
                             .child(tab.title.clone())
                             .into_any_element(),
@@ -201,7 +225,19 @@ impl Workspace {
                     .context_menu({
                         let workspace = cx.entity().downgrade();
                         let editable = tab.id.is_some();
-                        move |menu, _, _| {
+                        move |menu, window, cx| {
+                            let menu_id = workspace
+                                .update(cx, |this, cx| this.open_chat_tab_menu(window, cx))
+                                .ok();
+                            if let Some(menu_id) = menu_id {
+                                let menu_entity = cx.entity();
+                                let workspace_dismiss = workspace.clone();
+                                cx.subscribe_in(&menu_entity, window, move |_, _, _: &DismissEvent, window, cx| {
+                                    let _ = workspace_dismiss
+                                        .update(cx, |this, cx| this.close_chat_tab_menu(menu_id, window, cx));
+                                })
+                                .detach();
+                            }
                             let (rename, close, others, right, reopen) =
                                 (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
                             let edit_tab = edit_tab.clone();
@@ -240,7 +276,8 @@ impl Workspace {
                             }))
                         }
                     })
-            }))
+            })),
+            )
             .child(
                 div().h_full().flex_none().flex().items_center().pl_1()
                     .child(
@@ -253,6 +290,30 @@ impl Workspace {
             )
             // The strip past the tabs drags the window.
             .child(Self::drag_region("chat-tabs-drag"))
+    }
+
+    pub(super) fn open_chat_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.chat_tab_menu_id = self.chat_tab_menu_id.wrapping_add(1);
+        self.chat_tab_menu_open = true;
+        self.sync_surface_overlay(window, cx);
+        self.chat_tab_menu_id
+    }
+
+    pub(super) fn close_chat_tab_menu(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_tab_menu_id == id {
+            self.chat_tab_menu_open = false;
+            self.sync_surface_overlay(window, cx);
+        }
+    }
+
+    pub(super) fn sync_surface_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let expanded = self.surfaces.read(cx).is_expanded();
+        let agent_visible = !expanded && !self.is_terminal_mode(cx) && self.mode == Mode::Agent;
+        let covered = self.settings_open
+            || (!expanded && (self.overview_open || self.chat_tab_menu_open))
+            || (agent_visible && self.agent_panel.read(cx).has_webview_overlay(cx));
+        self.surfaces
+            .update(cx, |surfaces, cx| surfaces.set_overlay_covered(covered, window, cx));
     }
 
     pub(super) fn set_overview_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -1098,7 +1159,9 @@ impl Workspace {
             .when(!self.show_sidebar && self.mode == Mode::Agent && !terminal_mode, |this| {
                 this.child(self.render_editor_button("header-editor", cx))
             })
-            .when(self.mode == Mode::Agent && !terminal_mode, |this| this.child(self.render_project_overview(cx)))
+            .when(self.mode == Mode::Agent && !terminal_mode, |this| {
+                this.child(div().flex_none().child(self.render_project_overview(cx)))
+            })
             .when(!self.surfaces.read(cx).is_visible(), |this| {
                 this.child(
                     chrome_button("toggle-surfaces")

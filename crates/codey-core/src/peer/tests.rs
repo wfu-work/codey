@@ -32,8 +32,8 @@ fn invites_round_trip() {
     assert_eq!(invite.endpoints[0].kind, NetKind::Lan);
     assert_eq!(invite.nex_device_id.as_deref(), Some("dev_123"));
     assert_eq!(invite.pair_secret.as_deref(), Some(&[9u8; 16][..]));
-    assert!(parse_invite("termany1.abc").is_err());
-    assert!(parse_invite("codeany1.!!!").is_err());
+    assert!(parse_invite("other1.abc").is_err());
+    assert!(parse_invite("codey1.!!!").is_err());
 }
 
 #[test]
@@ -175,8 +175,8 @@ fn listener_serves_account_devices_by_ticket() {
         let pong = exchange(&mut s, &json!({ "ping": true })).await.unwrap();
         assert_eq!(pong["share"], true);
         let mut s = initiate_account(dial().await.unwrap(), &ticket, &key).await.unwrap();
-        exchange(&mut s, &json!({ "service": "codeany" })).await.unwrap();
-        let (mut ws, _) = tokio_tungstenite::client_async("ws://account/codeany", s).await.unwrap();
+        exchange(&mut s, &json!({ "service": "codey" })).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://account/codey", s).await.unwrap();
         let msg = agl::protocol::WireMsg::Request { id: "1".into(), method: "threads.list".into(), params: json!({}) }.to_json();
         ws.send(Message::Text(msg.into())).await.unwrap();
         let Some(Ok(Message::Text(reply))) = ws.next().await else { panic!("no reply") };
@@ -282,13 +282,13 @@ fn listener_pairs_and_serves_threads() {
         // Sharing off: no services.
         set_share(false);
         let mut s = initiate_as(dial().await.unwrap(), MODE_PAIRED, &me.private, Some(&host_key), None).await.unwrap();
-        assert!(exchange(&mut s, &json!({ "service": "codeany" })).await.is_err());
+        assert!(exchange(&mut s, &json!({ "service": "codey" })).await.is_err());
 
         // Sharing on: the thread service, over the encrypted link.
         set_share(true);
         let mut s = initiate_as(dial().await.unwrap(), MODE_PAIRED, &me.private, Some(&host_key), None).await.unwrap();
-        exchange(&mut s, &json!({ "service": "codeany" })).await.unwrap();
-        let (mut ws, _) = tokio_tungstenite::client_async("ws://peer/codeany", s).await.unwrap();
+        exchange(&mut s, &json!({ "service": "codey" })).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://peer/codey", s).await.unwrap();
         let mut thread = crate::threads::Thread::new(Some("/tmp/x".into()), "claude".into(), "full".into());
         thread.machine = Some("someone".into());
         thread.items.push(crate::threads::ChatItem::Assistant("hello".into()));

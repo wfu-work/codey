@@ -475,7 +475,7 @@ impl AgentPanel {
         Some(row.into_any_element())
     }
 
-    /// Collapsible DouChat-style card showing a private peer message sent during
+    /// Collapsible card showing a private peer message sent during
     /// a bot's turn (both the outgoing request and the peer's reply).
     pub(super) fn render_peer_exchange_card(
         &self,

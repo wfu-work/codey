@@ -35,15 +35,15 @@ codey-i18n  ◀──  codey-common  ◀──  codey-core  ◀──  codey-cli
 - Rust 工具链由 [rust-toolchain.toml](rust-toolchain.toml) 统一锁定（Rust 2024 Edition）。
 - 所有 CI 与发布任务均强制执行 `--locked`，修改 [Cargo.toml](Cargo.toml) 后必须同步提交更新后的 `Cargo.lock`。
 
-### 2.2 内部 Git 依赖与本地联调
+### 2.2 上游 Git 依赖与本地联调
 
-Codey 依赖三个 ThinkAny 生态内部 Crate，在 [Cargo.toml](Cargo.toml) 中明确锁定版本/修订号，并由 `Cargo.lock` 固定完整 commit SHA：
+Codey 依赖三个上游生态 Crate，在 [Cargo.toml](Cargo.toml) 中明确锁定版本/修订号，并由 `Cargo.lock` 固定完整 commit SHA：
 
 | Crate | 上游仓库 | 锁定策略 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `agl` | `thinkany-ai/agl` | 语义化 Git Tag（如 `v0.3.26`） | 智能体守护进程与多协议适配 |
-| `agc-core` | `thinkany-ai/agc` | 语义化 Git Tag（如 `v0.1.0`） | 多 Bot 群聊动态路由与委托调度 |
-| `nex` | `thinkany-ai/nex` | 固定 Commit SHA（上游暂未发布 Tag） | 中继连接与设备发现；上游打 Tag 后应优先切回 `tag = "v..."` |
+| `agl` | `github.com/thinkany-ai/agl` | 语义化 Git Tag（如 `v0.3.26`） | 智能体守护进程与多协议适配 |
+| `agc-core` | `github.com/thinkany-ai/agc` | 语义化 Git Tag（如 `v0.1.0`） | 多 Bot 群聊动态路由与委托调度 |
+| `nex` | `github.com/thinkany-ai/nex` | 固定 Commit SHA（上游暂未发布 Tag） | 中继连接与设备发现；上游打 Tag 后应优先切回 `tag = "v..."` |
 
 - **本地联调**：将 [.cargo/config.local.example.toml](.cargo/config.local.example.toml) 复制为 `.cargo/config.toml`（已加入 `.gitignore`），通过 `[patch]` 指向同级本地 checkout。
 - **Git SSH 重写兼容**：若本机 `~/.gitconfig` 配置了 `url.git@github.com:.insteadOf = https://github.com/`，Cargo 内置 `libgit2` 可能认证失败；请在 `.cargo/config.toml` 中启用 `[net] git-fetch-with-cli = true` 或传入 `CARGO_NET_GIT_FETCH_WITH_CLI=true`。
@@ -63,17 +63,17 @@ Codey 依赖三个 ThinkAny 生态内部 Crate，在 [Cargo.toml](Cargo.toml) �
 
 ---
 
-## 4. `codey` 与历史 `codeany` 命名边界
+## 4. `codey` 协议与命名统一约定
 
-产品名、Crate 名、二进制命令与默认数据目录均统一为 **`codey`**；但跨设备协议、加密域分离标签、云端域名与 CDN 路径仍保留历史 **`codeany`** 标识以维持与旧版客户端/服务端的线协议兼容。**请勿随意重命名下列兼容常量：**
+产品名、Crate 名、二进制命令、默认数据目录、跨设备协议、加密域分离标签、HTTP 校验头与安装脚本路径均统一使用 **`codey`** 标识：
 
-| 类别 | 标识符（保持兼容，禁止破坏性更名） | 位置 |
+| 类别 | 统一标识符 | 位置 |
 | :--- | :--- | :--- |
-| 加密协议前缀与 HKDF 标签 | `codeany-peer/v1 `、`codeany-pairing/v1`、`codeany-direct/v1` | `crates/codey-core/src/peer/crypto.rs` |
-| 授权码前缀 | `codeany1.` | `crates/codey-core/src/peer.rs` |
-| 跨设备服务名与标记 | `codeany`（同步）、`codeany.e2e`、`codeany.direct`、`codeany.pty`、`codeany.browser`、`codeany.host`、`codeany.server`、`codeany.id.<peer>` | `sync.rs`、`peer.rs`、`pty_host.rs`、`browser_host.rs`、`remote.rs` |
-| 账号域名与分发 CDN | `codeany.ai`、`cdn.codeany.ai`、`/scripts/headless-codeany/`、`/skills/headless-codeany/` | `remote.rs`、`paths.rs`、`script_connect.rs`、`online_updater.rs` |
-| 兼容识别（新旧并存） | `codey:` / `codeany:` 会话名前缀 | `agl_bridge/daemon.rs`、`agl_bridge/isolation.rs` |
+| 加密协议前缀与 HKDF 标签 | `codey-peer/v1 `、`codey-pairing/v1`、`codey-direct/v1` | `crates/codey-core/src/peer/crypto.rs` |
+| 授权码前缀 | `codey1.` | `crates/codey-core/src/peer.rs` |
+| 跨设备服务名与探测头 | `codey`、`codey.e2e`、`codey.direct`、`codey.pty`、`codey.browser`、`codey.host`、`codey.server`、`codey.id.<peer>`、`x-codey-service` | `sync.rs`、`peer.rs`、`pty_host.rs`、`browser_host.rs`、`remote.rs`、`ssh.rs` |
+| 会话名前缀 | `codey:` | `agl_bridge/daemon.rs`、`agl_bridge/isolation.rs` |
+| 自建中继与分发端点 | 由 `CODEY_SITE_URL` / `CODEY_CDN` 配置，使用 `/dl/install.sh`、`/dl/install.ps1`、`/dl/SKILL.md` | `paths.rs`、`script_connect.rs`、`online_updater.rs`、`server_updater.rs` |
 
 新增的内部接口、配置键、环境变量（`CODEY_*`）、桌面服务与本地数据路径一律使用 `codey`。
 

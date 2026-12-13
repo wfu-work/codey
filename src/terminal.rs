@@ -4,7 +4,15 @@
 //! The shell runs on this machine, or on another device: then its PTY is
 //! over there ([`crate::pty_host`]) and only its bytes travel.
 
-use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, Notify, OnResize, WindowSize},
@@ -23,6 +31,7 @@ use alacritty_terminal::{
 };
 use anyhow::Context as _;
 use futures::{SinkExt as _, StreamExt as _, channel::mpsc};
+use smallvec::SmallVec;
 use tokio_tungstenite::tungstenite::Message;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -57,11 +66,28 @@ fn shell_name() -> String {
 }
 
 #[derive(Clone)]
-struct Listener(mpsc::UnboundedSender<TermEvent>);
+struct Listener {
+    tx: mpsc::UnboundedSender<TermEvent>,
+    wakeup_pending: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn new(tx: mpsc::UnboundedSender<TermEvent>) -> Self {
+        Self {
+            tx,
+            wakeup_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        self.0.unbounded_send(event).ok();
+        if matches!(event, TermEvent::Wakeup)
+            && self.wakeup_pending.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.tx.unbounded_send(event).ok();
     }
 }
 
@@ -96,12 +122,40 @@ impl TermSize {
     }
 }
 
-struct VisibleCell {
+struct VisibleBgSpan {
     row: usize,
-    column: usize,
+    start_col: usize,
     width_in_cells: f32,
+    color: Hsla,
+}
+
+struct VisibleSegment {
+    row: usize,
+    start_col: usize,
+    /// `Some(width_in_cells)` for wide / combining cells painted centered in their
+    /// cell box; `None` for contiguous single-width runs shaped in one call with
+    /// `force_width = Some(cell_width)` (which hits GPUI's LineLayoutCache).
+    single_cell_width: Option<f32>,
     text: SharedString,
-    run: TextRun,
+    runs: SmallVec<[TextRun; 4]>,
+}
+
+/// A detected clickable URL/hyperlink under the mouse cursor in the terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalLinkMatch {
+    /// Normalized `http://` or `https://` URL ready to open.
+    url: String,
+    /// Visible viewport cell ranges `(row, start_col, end_col_exclusive)` covered
+    /// by the link (may span multiple rows for wrapped lines).
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl TerminalLinkMatch {
+    fn contains_cell(&self, row: usize, col: usize) -> bool {
+        self.spans
+            .iter()
+            .any(|&(r, start, end)| r == row && col >= start && col < end)
+    }
 }
 
 /// What the view tells a shell on another device.
@@ -122,9 +176,29 @@ pub struct TerminalView {
     machine: Option<String>,
     size: TermSize,
     bounds: Bounds<Pixels>,
+    bounds_measured: bool,
     title: SharedString,
     exited: bool,
+    reconnecting: bool,
     selecting: bool,
+    /// Mouse button currently pressed and forwarded to the PTY under `TermMode::MOUSE_MODE`.
+    mouse_reported_button: Option<MouseButton>,
+    /// Last 0-based viewport `(col, row)` reported to the PTY for drag/motion deduplication.
+    last_mouse_cell: Option<(usize, usize)>,
+    /// Last mouse position inside the terminal bounds (for refreshing hovered links on scroll/output).
+    last_hover_position: Option<Point<Pixels>>,
+    /// Last 0-based viewport `(col, row)` inspected for terminal links.
+    last_hover_cell: Option<(usize, usize)>,
+    /// Currently hovered URL/hyperlink in the visible terminal grid.
+    hovered_link: Option<TerminalLinkMatch>,
+    /// Whether the platform link-open modifier (`⌘` on macOS, `Ctrl` elsewhere) is currently held.
+    link_modifier_down: bool,
+    /// Link armed on `Cmd`/`Ctrl` + left mouse down, triggered on mouse up if not dragged away.
+    pending_link_click: Option<(String, Point<Pixels>)>,
+    /// Fractional scroll remainders (in cell units) so smooth trackpad scrolls
+    /// accumulate across events instead of rounding small deltas to zero.
+    scroll_remainder_x: f32,
+    scroll_remainder_y: f32,
     /// Active IME composition text (preedit), rendered inline at the cursor.
     marked_text: String,
     /// Selected sub-range within `marked_text` in UTF-16 code units.
@@ -174,9 +248,18 @@ pub struct TerminalTitleChanged(pub SharedString);
 /// (detected agent, explicit status pill, title, activity).
 pub struct TerminalMetaChanged(pub crate::pty_host::MuxMeta);
 
+/// The user clicked a URL/hyperlink in the terminal output.
+pub struct TerminalOpenUrl {
+    /// The device the terminal runs on (`None` = this device).
+    pub machine: Option<String>,
+    /// Normalized `http://` or `https://` URL.
+    pub url: String,
+}
+
 impl EventEmitter<TerminalExited> for TerminalView {}
 impl EventEmitter<TerminalTitleChanged> for TerminalView {}
 impl EventEmitter<TerminalMetaChanged> for TerminalView {}
+impl EventEmitter<TerminalOpenUrl> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -215,7 +298,8 @@ impl TerminalView {
             cell_height: line_height(cx.theme().font_size),
         };
         let (tx, rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
 
         let config = term::Config {
             scrolling_history: 10_000,
@@ -246,7 +330,7 @@ impl TerminalView {
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
-        Ok(Self::build(term, Link::Local(notifier), machine, size, rx, cx))
+        Ok(Self::build(term, Link::Local(notifier), machine, size, rx, wakeup_pending, cx))
     }
 
     /// A shell in `cwd` (or `bot`'s workspace / plain chat `thread`'s folder
@@ -271,7 +355,8 @@ impl TerminalView {
             cell_height: line_height(cx.theme().font_size),
         };
         let (tx, rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
             scrolling_history: 10_000,
             ..Default::default()
@@ -301,7 +386,7 @@ impl TerminalView {
             listener,
             from_view,
         ));
-        Self::build(term, Link::Remote(to_remote), view_machine, size, rx, cx)
+        Self::build(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, cx)
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -328,7 +413,9 @@ impl TerminalView {
         };
         let (tx, rx) = mpsc::unbounded();
         let (meta_tx, meta_rx) = mpsc::unbounded();
-        let listener = Listener(tx);
+        let (reconnecting_tx, reconnecting_rx) = mpsc::unbounded();
+        let listener = Listener::new(tx);
+        let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
             scrolling_history: 10_000,
             ..Default::default()
@@ -350,9 +437,20 @@ impl TerminalView {
             term.clone(),
             listener,
             meta_tx,
+            reconnecting_tx,
             from_view,
         ));
-        Ok(Self::build_with_meta(term, Link::Remote(to_remote), view_machine, size, rx, Some(meta_rx), cx))
+        Ok(Self::build_with_channels(
+            term,
+            Link::Remote(to_remote),
+            view_machine,
+            size,
+            rx,
+            wakeup_pending,
+            Some(meta_rx),
+            Some(reconnecting_rx),
+            cx,
+        ))
     }
 
     fn build(
@@ -361,21 +459,46 @@ impl TerminalView {
         machine: Option<String>,
         size: TermSize,
         rx: mpsc::UnboundedReceiver<TermEvent>,
+        wakeup_pending: Arc<AtomicBool>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_meta(term, link, machine, size, rx, None, cx)
+        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, None, None, cx)
     }
 
-    fn build_with_meta(
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_channels(
         term: Arc<FairMutex<Term<Listener>>>,
         link: Link,
         machine: Option<String>,
         size: TermSize,
         mut rx: mpsc::UnboundedReceiver<TermEvent>,
+        wakeup_pending: Arc<AtomicBool>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
+        reconnecting_rx: Option<mpsc::UnboundedReceiver<bool>>,
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
+            if let Some(mut reconnecting_rx) = reconnecting_rx {
+                cx.spawn(async move |this, cx| {
+                    while let Some(mut reconnecting) = reconnecting_rx.next().await {
+                        while let Ok(newer) = reconnecting_rx.try_recv() {
+                            reconnecting = newer;
+                        }
+                        if this
+                            .update(cx, |this: &mut Self, cx| {
+                                if this.reconnecting != reconnecting {
+                                    this.reconnecting = reconnecting;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             if let Some(mut meta_rx) = meta_rx {
                 cx.spawn(async move |this, cx| {
                     while let Some(mut meta) = meta_rx.next().await {
@@ -404,16 +527,37 @@ impl TerminalView {
             }
 
             let events_task = cx.spawn(async move |this, cx| {
+                // Target ~120fps frame pacing during rapid output bursts while
+                // keeping single keystrokes and sparse output at 0ms latency.
+                const FRAME_BUDGET: Duration = Duration::from_millis(8);
+                let mut last_notify = Instant::now() - FRAME_BUDGET;
+
                 while let Some(event) = rx.next().await {
-                    // Coalesce bursts of output into a single repaint.
                     let mut events = vec![event];
                     while let Ok(event) = rx.try_recv() {
                         events.push(event);
                     }
+                    // If we already painted within the current frame window and
+                    // this batch only contains visual wakeups, wait out the rest
+                    // of the 8ms frame budget so fast agent/build streams stay silky
+                    // smooth instead of starving input and drag events.
+                    let only_wakeups = events.iter().all(|e| matches!(e, TermEvent::Wakeup));
+                    let elapsed = last_notify.elapsed();
+                    if only_wakeups && elapsed < FRAME_BUDGET {
+                        cx.background_executor()
+                            .timer(FRAME_BUDGET - elapsed)
+                            .await;
+                        while let Ok(event) = rx.try_recv() {
+                            events.push(event);
+                        }
+                    }
+                    wakeup_pending.store(false, Ordering::Release);
+                    last_notify = Instant::now();
                     let result = this.update(cx, |this: &mut Self, cx| {
                         for event in events {
                             this.handle_event(event, cx);
                         }
+                        this.refresh_hovered_link_if_needed();
                         cx.notify();
                     });
                     if result.is_err() {
@@ -428,9 +572,20 @@ impl TerminalView {
                 machine,
                 size,
                 bounds: Bounds::default(),
+                bounds_measured: false,
                 title: shell_name().into(),
                 exited: false,
+                reconnecting: false,
                 selecting: false,
+                mouse_reported_button: None,
+                last_mouse_cell: None,
+                last_hover_position: None,
+                last_hover_cell: None,
+                hovered_link: None,
+                link_modifier_down: false,
+                pending_link_click: None,
+                scroll_remainder_x: 0.0,
+                scroll_remainder_y: 0.0,
                 marked_text: String::new(),
                 marked_selected_range: None,
                 focus_handle: cx.focus_handle(),
@@ -480,10 +635,12 @@ impl TerminalView {
             // The child's status comes before `Exit`.
             TermEvent::ChildExit(status) if !self.exited => {
                 self.exited = true;
+                self.reconnecting = false;
                 cx.emit(TerminalExited { success: Some(status.success()) });
             }
             TermEvent::Exit if !self.exited => {
                 self.exited = true;
+                self.reconnecting = false;
                 cx.emit(TerminalExited { success: None });
             }
             _ => {}
@@ -514,6 +671,7 @@ impl TerminalView {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, cell_width: Pixels, cell_height: Pixels, cx: &mut Context<Self>) {
         self.bounds = bounds;
+        self.bounds_measured = true;
         let columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
         let lines = ((bounds.size.height / cell_height).floor() as usize).max(1);
         let size = TermSize {

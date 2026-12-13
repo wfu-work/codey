@@ -292,6 +292,7 @@ impl PreviewSurface {
     pub(super) fn update_webview_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(webview) = &self.webview {
             let show = self.active
+                && !self.occluded
                 && !self.menu_open
                 && !window.has_active_dialog(cx)
                 && self.kind.uses_webview()

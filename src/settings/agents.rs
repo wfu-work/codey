@@ -291,6 +291,30 @@ impl Settings {
             return;
         }
         let terminal = crate::terminal::TerminalView::installer(command.clone(), cx).map_err(|err| format!("{err:#}"));
+        let open_url = terminal.as_ref().ok().map(|terminal| {
+            cx.subscribe(terminal, |_, _, event: &crate::terminal::TerminalOpenUrl, cx| {
+                let url = event.url.clone();
+                let Some(machine) = event.machine.clone() else {
+                    cx.open_url(&url);
+                    return;
+                };
+                if !crate::browser_host::is_loopback_url(&url) {
+                    cx.open_url(&url);
+                    return;
+                }
+                let (tx, rx) = futures::channel::oneshot::channel();
+                crate::agl_bridge::runtime().spawn(async move {
+                    let resolved = crate::browser_host::resolve_local_browser_url(&machine, &url).await;
+                    let _ = tx.send(resolved);
+                });
+                cx.spawn(async move |_, cx| {
+                    if let Ok(Ok(local_url)) = rx.await {
+                        let _ = cx.update(|cx| cx.open_url(&local_url));
+                    }
+                })
+                .detach();
+            })
+        });
         let exit = terminal.as_ref().ok().map(|terminal| {
             terminal.read(cx).focus_handle(cx).focus(window, cx);
             let agent = agent.clone();
@@ -339,7 +363,7 @@ impl Settings {
         if kind == AgentOperationKind::Uninstall && self.agent_editor.as_ref().is_some_and(|editor| editor.id == agent) {
             self.agent_editor = None;
         }
-        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, tab: None, finished, failed: finished, _exit: exit });
+        self.agent_operation = Some(AgentOperation { agent, kind, command, terminal, tab: None, finished, failed: finished, _exit: exit, _open_url: open_url });
         cx.notify();
     }
 

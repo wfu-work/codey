@@ -13,7 +13,8 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne
 }
 $cdn = if ($PackageCdn) { $PackageCdn.TrimEnd('/') }
     elseif ($env:CODEY_CDN) { $env:CODEY_CDN.TrimEnd('/') }
-    else { 'https://cdn.codeany.ai' }
+    elseif ($env:CODEY_SITE_URL) { $env:CODEY_SITE_URL.TrimEnd('/') }
+    else { throw 'Set -PackageCdn, CODEY_CDN, or CODEY_SITE_URL to your Codey server or CDN URL.' }
 $dir = if ($env:CODEY_INSTALL_DIR) { $env:CODEY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Codey\bin' }
 $dir = [IO.Path]::GetFullPath($dir)
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -89,7 +90,7 @@ try {
             Write-Output 'Connected. This server will appear in Settings > Devices in Codey.'
         }
     } else {
-        Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start Codey at login, then & '$($destination.Replace("'", "''"))' login to sign in with codeany.ai."
+        Write-Output "Run & '$($destination.Replace("'", "''"))' service install to start Codey at login, then & '$($destination.Replace("'", "''"))' login to sign in to your Codey server."
     }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force

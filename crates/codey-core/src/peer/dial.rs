@@ -55,7 +55,7 @@ where
     Err(errors.swap_remove(pos))
 }
 
-/// A relay stream as plain bytes (the `codeany.e2e` service is tcp).
+/// A relay stream as plain bytes (the `codey.e2e` service is tcp).
 fn relay_bytes(ws: nex::WsStream) -> DuplexStream {
     let (app, inner) = tokio::io::duplex(256 * 1024);
     let (mut sink, mut stream) = ws.split();

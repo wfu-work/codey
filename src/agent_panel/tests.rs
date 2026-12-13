@@ -126,18 +126,18 @@ mod group_tests {
 
     #[test]
     fn message_bold_before_chinese_prose() {
-        use super::normalize_message_bold;
+        use crate::style::normalize_markdown_bold;
 
         let source = "- **已暂停：**每天检查\n- **周一 09:00 可能有两个任务：**10 月 26 日创建";
         let expected = "- **已暂停：** 每天检查\n- **周一 09:00 可能有两个任务：** 10 月 26 日创建";
-        assert_eq!(normalize_message_bold(source), expected);
+        assert_eq!(normalize_markdown_bold(source), expected);
         for source in [
             "`**已暂停：**每天`",
             "```text\n**已暂停：**每天\n```",
             r"\**已暂停：**每天",
             "**已暂停：** 每天",
         ] {
-            assert_eq!(normalize_message_bold(source), source);
+            assert_eq!(normalize_markdown_bold(source), source);
         }
     }
 

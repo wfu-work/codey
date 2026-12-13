@@ -13,7 +13,7 @@ default-members = ["."]
 version = "0.1.30"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/thinkany-ai/codeany"
+repository = "https://github.com/wfu-work/codey"
 
 [workspace.dependencies]
 alacritty_terminal = "0.26"
@@ -30,9 +30,9 @@ futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
-# Internal ThinkAny ecosystem crates (exact revisions locked in Cargo.lock).
+# Upstream ecosystem crates (exact revisions locked in Cargo.lock).
 # `nex` currently publishes no git tags upstream, so it is pinned to an exact commit.
-agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.26" }
+agl = { git = "https://github.com/thinkany-ai/agl", tag = "v0.3.30" }
 agc-core = { git = "https://github.com/thinkany-ai/agc", tag = "v0.1.0" }
 nex = { git = "https://github.com/thinkany-ai/nex", rev = "12ea252" }
 tokio-tungstenite = "0.26"
@@ -65,8 +65,8 @@ repository.workspace = true
 # `cargo deb --no-build` after `cargo build --release` (see the Linux CI job).
 [package.metadata.deb]
 name = "codey"
-maintainer = "ThinkAny, LLC"
-copyright = "ThinkAny, LLC"
+maintainer = "Codey"
+copyright = "Codey"
 section = "devel"
 priority = "optional"
 extended-description = "Codey: a lightweight coding-agent app with an editor."

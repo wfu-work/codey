@@ -52,7 +52,7 @@ pub(super) fn brand_saved_sessions(path: &std::path::Path) -> Result<()> {
     let mut sessions: Vec<Value> = serde_json::from_slice(&bytes)?;
     let mut changed = false;
     for session in &mut sessions {
-        if session["name"].as_str().is_some_and(|name| name.starts_with("codey:") || name.starts_with("codeany:"))
+        if session["name"].as_str().is_some_and(|name| name.starts_with("codey:"))
             && session["app_name"].is_null()
         {
             session["app_name"] = json!("Codey");

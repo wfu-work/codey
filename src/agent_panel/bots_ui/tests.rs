@@ -163,7 +163,7 @@ fn markdown_preview_text_strips_markdown_syntax_to_plain_text() {
     );
     assert_eq!(
         markdown_preview_text("**这台 Mac 上，当前的慢。**主要来自后台任务。"),
-        "这台 Mac 上，当前的慢。主要来自后台任务。"
+        "这台 Mac 上，当前的慢。 主要来自后台任务。"
     );
     assert_eq!(
         markdown_preview_text("### 排查结论\n\n- 查看 [日志](https://example.com) 和 `Cargo.toml`\n- ~~旧方案~~ *新方案*"),

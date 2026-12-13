@@ -25,7 +25,8 @@ pub const USAGE: &str = "usage:
   codey term send <pane_id> <text...> [--no-enter] [--device <name>] [--json]
   codey term read [pane_id] [--lines <n>] [--raw] [--device <name>] [--json]
   codey term status [--pane <id>] [--kind working|waiting|done|error] [--title <title>] [--agent <name>] [--clear] [--device <name>] [<text...>]
-  codey term close [pane_id] [--device <name>] [--json]";
+  codey term close [pane_id] [--device <name>] [--json]
+  codey term daemon [status|stop]";
 
 pub fn run(args: &[String]) -> i32 {
     match cli(args) {
@@ -52,6 +53,7 @@ fn cli(args: &[String]) -> Result<()> {
         "read" => cmd_read(rest),
         "status" => cmd_status(rest),
         "close" | "kill" => cmd_close(rest),
+        "daemon" => cmd_daemon(rest),
         other => bail!("unknown term command `{other}`\n\n{USAGE}"),
     }
 }
@@ -63,19 +65,37 @@ fn env_pane_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Send one JSON request to the persistent `codeany.pty` daemon (local or remote).
+/// Send one JSON request to the persistent `codey.pty` daemon (local or remote).
 fn pty_request(device: Option<&str>, payload: Value) -> Result<Value> {
-    let params = json!({ "machine": device, "service": PTY_SERVICE });
-    let reply = crate::device_cli::desktop_call("backend.open", params)
-        .context("Codey background service is not running")?;
-    let url = reply
-        .as_str()
-        .context("Codey did not return a terminal service URL")?
-        .to_string();
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let url = if device.is_none() && cfg!(unix) {
+        let is_read_only_probe = payload.get("list").is_some() || payload.get("kill").is_some();
+        if is_read_only_probe {
+            match rt.block_on(crate::pty_host::existing_daemon_url()) {
+                Some(url) => url,
+                None => {
+                    return Ok(if payload.get("list").is_some() {
+                        json!({ "ok": true, "sessions": [] })
+                    } else {
+                        json!({ "ok": true, "killed": false })
+                    });
+                }
+            }
+        } else {
+            rt.block_on(crate::pty_host::server_url())?
+        }
+    } else {
+        let params = json!({ "machine": device, "service": PTY_SERVICE });
+        let reply = crate::device_cli::desktop_call("backend.open", params)
+            .context("Codey background service is not running")?;
+        reply
+            .as_str()
+            .context("Codey did not return a terminal service URL")?
+            .to_string()
+    };
+
     rt.block_on(async move {
         let (mut ws, _) = tokio_tungstenite::connect_async(&url)
             .await
@@ -95,6 +115,32 @@ fn pty_request(device: Option<&str>, payload: Value) -> Result<Value> {
         }
         Ok(value)
     })
+}
+
+fn cmd_daemon(args: &[String]) -> Result<()> {
+    let action = args.first().map(String::as_str).unwrap_or("status");
+    match action {
+        "status" => {
+            if let Some(info) = crate::pty_host::read_daemon_info() {
+                println!(
+                    "pty-daemon running (pid {}, port {}, protocol {}, v{})",
+                    info.pid, info.port, info.protocol, info.version
+                );
+            } else {
+                println!("pty-daemon is not running.");
+            }
+            Ok(())
+        }
+        "stop" => {
+            if crate::pty_host::stop_daemon()? {
+                println!("Stopped pty-daemon.");
+            } else {
+                println!("pty-daemon is not running.");
+            }
+            Ok(())
+        }
+        other => bail!("unknown daemon action `{other}`\n\n{USAGE}"),
+    }
 }
 
 fn cmd_list(args: &[String]) -> Result<()> {
