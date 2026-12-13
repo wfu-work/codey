@@ -8,9 +8,9 @@
 pub use codey_i18n as i18n;
 pub use codey_common::{chat_tabs, command, ids, paths, power, script_connect, themes};
 pub use codey_core::{
-    agl_bridge, browser_host, cli_install, db, desktop_devices, exec, git, live, peer,
+    agl_bridge, browser_host, cli_install, db, desktop_devices, exec, git, imc, live, peer,
     project_logo, pty_host, remote, rt, serve, server_updater, service, services, ssh, sync,
-    tasks, usage,
+    tasks, ui_cards, usage,
 };
 pub use codey_cli::{cli_cmd, mcp, peer_cli, task_cli, term_cli, thread_cli};
 
@@ -37,6 +37,8 @@ mod hub;
 mod hub_view;
 #[cfg(feature = "app")]
 mod icons;
+#[cfg(feature = "app")]
+mod im_channel_dialog;
 #[cfg(feature = "app")]
 mod image_clipboard;
 #[cfg(feature = "app")]

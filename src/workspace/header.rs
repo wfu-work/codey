@@ -667,12 +667,36 @@ impl Workspace {
             });
         });
 
+        let im_workspace = workspace.clone();
+        let im_bot_id = bot.id.clone();
+        let im_row = custom_row(
+            "overview-bot-im",
+            Icon::new(IconName::Send)
+                .size(ICON)
+                .flex_none()
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+            ellipsis(t("IM Channels").to_string()),
+            Some(IconName::ChevronRight),
+        )
+        .cursor_pointer()
+        .hover(|this| this.bg(theme.list_hover))
+        .on_click(move |_, window, cx| {
+            let _ = im_workspace.update(cx, |this, cx| {
+                this.set_overview_open(false, cx);
+                this.agent_panel.update(cx, |panel, cx| {
+                    panel.open_im_channels_for_bot(im_bot_id.clone(), window, cx);
+                });
+            });
+        });
+
         Self::bot_overview_panel()
             .child(Self::overview_workspace_row(workspace.clone(), ws.as_ref(), cx))
             .child(bot_row)
             .child(model_row)
             .child(access_row)
             .child(Self::bot_overview_folder_row(bot.folder.as_deref(), true, workspace.clone(), cx))
+            .child(im_row)
             .children(self.overview_tasks(workspace, cx))
             .into_any_element()
     }
@@ -730,6 +754,26 @@ impl Workspace {
             .child(Self::bot_overview_row("overview-group-members", icon(IconName::Users), members.into_any_element(), None, cx))
             .child(Self::bot_overview_row("overview-group-access", icon(access_icon), Self::bot_overview_label(access_label.into()), None, cx))
             .child(Self::bot_overview_folder_row(group.folder.as_deref(), can_open_folder, workspace.clone(), cx))
+            .child({
+                let im_group_ws = workspace.clone();
+                Self::bot_overview_row(
+                    "overview-group-im",
+                    icon(IconName::Send),
+                    Self::bot_overview_label(t("IM Channels").to_string()),
+                    Some(IconName::ChevronRight),
+                    cx,
+                )
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.list_hover))
+                .on_click(move |_, window, cx| {
+                    let _ = im_group_ws.update(cx, |this, cx| {
+                        this.set_overview_open(false, cx);
+                        this.agent_panel.update(cx, |panel, cx| {
+                            panel.open_im_channels_for_group(id, window, cx);
+                        });
+                    });
+                })
+            })
             .children(self.overview_tasks(workspace, cx))
             .into_any_element()
     }

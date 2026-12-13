@@ -14,7 +14,7 @@ SPARKLE_SHA=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
 SDK_ROOT="${RUNNER_TEMP:-$PWD/target}/sparkle-sdk"
 SDK="$SDK_ROOT/$SPARKLE_VERSION"
 RELEASES="$PWD/target/distribution"
-VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+VERSION=$(cargo pkgid -p codey --locked | sed 's/.*[#@]//')
 DIST="$RELEASES/$VERSION"
 DMG="Codey_${VERSION}_arm64.dmg"
 ZIP="Codey_${VERSION}_arm64.zip"
@@ -107,6 +107,7 @@ package() {
         "${sign[@]}" "$framework/Versions/B/Autoupdate"
         "${sign[@]}" "$framework/Versions/B/Updater.app"
         "${sign[@]}" "$framework/Versions/B"
+        [ ! -f "$app/Contents/MacOS/imc" ] || "${sign[@]}" "$app/Contents/MacOS/imc"
         "${sign[@]}" "$app"
         /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 

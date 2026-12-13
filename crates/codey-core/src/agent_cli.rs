@@ -150,6 +150,23 @@ pub fn peers_briefing(thread_id: u64, from_name: &str, has_mcp: bool) -> Option<
     ))
 }
 
+/// Concise schema briefing for Codey's native inline Generative UI cards
+/// (injected ONLY into desktop threads whose UI renders `codey-ui` cards).
+pub fn ui_cards_briefing() -> String {
+    "<codey-ui>\n\
+     This desktop chat natively renders fenced ```codey-ui JSON blocks as interactive cards. Default to normal Markdown for regular text and simple lists/tables; only emit a ```codey-ui block (always with the `codey-ui` fence tag, never `json`) when an interactive component genuinely improves UX:\n\
+     - Choice: {\"type\":\"choice\",\"questions\":[{\"prompt\":\"...\",\"multi_select\":false,\"options\":[{\"key\":\"1\",\"text\":\"...\",\"recommended\":true}]}]}\n\
+     - Secret (saved locally to .env, never sent to chat): {\"type\":\"secret\",\"title\":\"...\",\"target_env_file\":\".env\",\"fields\":[{\"key\":\"API_KEY\",\"label\":\"...\",\"placeholder\":\"sk-...\"}]}\n\
+     - Carousel (horizontal swipe cards): {\"type\":\"carousel\",\"title\":\"...\",\"items\":[{\"author_name\":\"...\",\"author_handle\":\"@...\",\"timestamp\":\"...\",\"body\":\"...\",\"reply\":{\"label\":\"...\",\"body\":\"...\"},\"url\":\"https://...\"}]}\n\
+     - Form: {\"type\":\"form\",\"title\":\"...\",\"fields\":[{\"name\":\"...\",\"label\":\"...\",\"kind\":\"text|textarea|password|number|select|toggle\",\"options\":[...],\"required\":true}]}\n\
+     - Sortable Table (for large datasets needing sort/CSV export): {\"type\":\"table\",\"title\":\"...\",\"columns\":[\"...\"],\"rows\":[[\"...\"]]}\n\
+     - Chart: {\"type\":\"chart\",\"title\":\"...\",\"chart_type\":\"line|area|bar|pie\",\"labels\":[\"...\"],\"series\":[{\"name\":\"...\",\"values\":[1,2]}],\"unit\":\"ms\"}\n\
+     - Map: {\"type\":\"map\",\"title\":\"...\",\"markers\":[{\"lat\":39.9,\"lng\":116.4,\"label\":\"...\"}],\"routes\":[[[39.9,116.4],[39.92,116.45]]]}\n\
+     - Custom GUI / HTML sandbox (call window.codey.submit(payload) to reply to chat): {\"type\":\"widget\",\"title\":\"...\",\"description\":\"...\",\"html\":\"<div>...</div>\"}\n\
+     </codey-ui>\n\n"
+        .to_string()
+}
+
 fn shell_quote_task(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) {
         s.to_string()

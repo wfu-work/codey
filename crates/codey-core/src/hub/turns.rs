@@ -352,7 +352,22 @@ impl Engine {
                 })
                 .unwrap_or_else(|| "agent".to_string());
             let peers = crate::agent_cli::peers_briefing(id, &from_name, has_mcp).unwrap_or_default();
-            devices + &tasks + &peers
+            // Only inject Generative UI card instructions for interactive desktop
+            // 1:1 threads — never for headless server mode, IM-bridged bot/group
+            // chats, peer `codey ask` calls, or scheduled tasks.
+            let supports_ui_cards = cfg!(feature = "app")
+                && s.thread(id).is_some_and(|t| {
+                    t.bot.is_none()
+                        && t.member_of.is_none()
+                        && t.group.is_none()
+                        && t.task.is_none()
+                });
+            let ui_cards = if supports_ui_cards {
+                crate::agent_cli::ui_cards_briefing()
+            } else {
+                String::new()
+            };
+            devices + &tasks + &peers + &ui_cards
         } else {
             String::new()
         };

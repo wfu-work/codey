@@ -310,6 +310,7 @@ impl Hub {
         s.running = update.running;
         s.member_turns = update.member_turns;
         s.bot_runtime.active_peer_exchanges = update.active_peer_exchanges;
+        s.client_group_queued = update.group_queued;
         s.pending_prompts = update.pending;
         s.notes = update.notes;
         s.unread = update.unread;

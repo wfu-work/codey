@@ -465,8 +465,10 @@ impl Engine {
                 (decision.targets, decision.dispatch_order)
             };
             let thread = s.thread_mut(id).expect("the thread is there");
+            crate::im_bridge::note_user_message(id, message.im_source.as_ref());
             let mut said = GroupMessage::user(message.text, message.images);
             said.task = message.task;
+            said.im_source = message.im_source;
             let chat = thread.group.as_mut().expect("a group");
             chat.messages.push(said);
             chat.last_question_by = None;
@@ -893,6 +895,26 @@ impl Engine {
     }
 
     pub fn post_to_group(&mut self, group_id: u64, bot: &str, message: GroupMessage, cx: &mut Cx<Self>) {
+        let im_notify = {
+            let s = self.s();
+            s.thread(group_id).and_then(|thread| {
+                let bot_name = s
+                    .store
+                    .bot(bot)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| bot.to_string());
+                if let Some(ref bot_id) = thread.bot {
+                    Some(("bot".to_string(), bot_id.clone(), bot_name, false))
+                } else {
+                    thread
+                        .group
+                        .as_ref()
+                        .and_then(|g| g.group.clone())
+                        .map(|gid| ("group".to_string(), gid, bot_name, true))
+                }
+            })
+        };
+        let im_message = message.clone();
         let (wake, dispatch_order): (Vec<agc_core::RouteTarget>, bots::DispatchOrder) = {
             let mut s = self.sm();
             let Some(thread) = s.thread(group_id) else { return };
@@ -946,6 +968,16 @@ impl Engine {
             let _ = self.advance_group_queue(group_id, cx);
         }
         self.s().store.save();
+        if let Some((target_kind, target_id, bot_name, is_group)) = im_notify {
+            crate::im_bridge::notify_group_reply(
+                group_id,
+                &target_kind,
+                &target_id,
+                &bot_name,
+                is_group,
+                &im_message,
+            );
+        }
         cx.emit(HubEvent::ThreadChanged(group_id));
         cx.emit(HubEvent::TurnFinished);
         cx.notify();

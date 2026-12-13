@@ -40,6 +40,8 @@ mod ssh_pane;
 mod script_pane;
 #[path = "settings_workspaces.rs"]
 mod workspaces_pane;
+#[path = "settings_im_channels.rs"]
+mod im_channels_pane;
 
 const NAV_WIDTH: f32 = 240.;
 const CONTENT_MAX_WIDTH: Pixels = px(840.);
@@ -65,6 +67,7 @@ enum Section {
     Appearance,
     Agents,
     Tasks,
+    ImChannels,
     Devices,
     Workspaces,
     Shortcuts,
@@ -101,6 +104,7 @@ enum DeviceFilter {
     Agents,
     Tasks,
     Workspaces,
+    ImChannels,
 }
 
 impl Section {
@@ -109,7 +113,7 @@ impl Section {
         (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About]),
         (
             Some("Multi-device sync"),
-            &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks],
+            &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks, Section::ImChannels],
         ),
     ];
 
@@ -119,6 +123,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
+            Section::ImChannels => "IM Channels",
             Section::Devices => "Devices",
             Section::Workspaces => "Workspaces",
             Section::Shortcuts => "Shortcuts",
@@ -132,6 +137,7 @@ impl Section {
             Section::Appearance => IconName::Palette,
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
+            Section::ImChannels => IconName::Send,
             Section::Devices => IconName::Monitor,
             Section::Workspaces => IconName::Layers,
             Section::Shortcuts => IconName::Keyboard,
@@ -301,6 +307,9 @@ pub struct Settings {
     task_device: Option<String>,
     /// The device whose workspaces show; None is this one.
     workspace_device: Option<String>,
+    /// The device whose IM Channels show; None is this one.
+    im_channel_device: Option<String>,
+    imc: im_channels_pane::ImChannelsState,
     /// The tab Settings → Devices shows.
     device_tab: DeviceTab,
     /// The workspace being made or changed.
@@ -399,6 +408,8 @@ impl Settings {
             agent_device: None,
             task_device: None,
             workspace_device: None,
+            im_channel_device: None,
+            imc: im_channels_pane::ImChannelsState::default(),
             device_tab: DeviceTab::Account,
             workspace_editor: None,
             workspace_delete: None,
@@ -593,8 +604,11 @@ impl Settings {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if matches!(section, Section::Devices | Section::General) {
+        if matches!(section, Section::Devices | Section::General | Section::ImChannels) {
             self.watch_devices(cx);
+        }
+        if section == Section::ImChannels {
+            self.load_imc_overview(cx);
         }
         cx.notify();
     }
@@ -611,7 +625,11 @@ impl Settings {
             self.workspace_device = machine.clone();
         }
         if self.task_editor.is_none() {
-            self.task_device = machine;
+            self.task_device = machine.clone();
+        }
+        if self.im_channel_device != machine {
+            self.im_channel_device = machine;
+            self.imc.reset_for_device();
         }
         cx.notify();
     }
@@ -621,6 +639,7 @@ impl Settings {
             DeviceFilter::Agents => self.agent_device.clone(),
             DeviceFilter::Tasks => self.task_device.clone(),
             DeviceFilter::Workspaces => self.workspace_device.clone(),
+            DeviceFilter::ImChannels => self.im_channel_device.clone(),
         };
         // This device goes by its name, tagged as this one in the menu.
         let mut choices = vec![(None, remote::this_name())];
@@ -650,7 +669,7 @@ impl Settings {
                         }
                     }
                 }
-                DeviceFilter::Agents => {}
+                DeviceFilter::Agents | DeviceFilter::ImChannels => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -671,6 +690,7 @@ impl Settings {
                     DeviceFilter::Agents => "agent-device-filter",
                     DeviceFilter::Tasks => "task-device-filter",
                     DeviceFilter::Workspaces => "workspace-device-filter",
+                    DeviceFilter::ImChannels => "im-channel-device-filter",
                 })
                 .outline().app_icon(IconName::Monitor).app_label(label).dropdown_caret(true)
                 .disabled(match filter {
@@ -680,6 +700,7 @@ impl Settings {
                         self.agent_editor.is_some()
                             || self.agent_operation.as_ref().is_some_and(|op| !op.finished)
                     }
+                    DeviceFilter::ImChannels => false,
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -707,6 +728,13 @@ impl Settings {
                                         if this.agent_device != choice {
                                             this.agent_device = choice.clone();
                                             this.reset_agent_state();
+                                        }
+                                    }
+                                    DeviceFilter::ImChannels => {
+                                        if this.im_channel_device != choice {
+                                            this.im_channel_device = choice.clone();
+                                            this.imc.reset_for_device();
+                                            this.load_imc_overview(cx);
                                         }
                                     }
                                 }
@@ -802,6 +830,7 @@ impl Render for Settings {
             Section::Appearance => self.render_appearance(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
+            Section::ImChannels => self.render_im_channels(window, cx),
             Section::Devices => self.render_devices(window, cx),
             Section::Workspaces => self.render_workspaces(window, cx),
             Section::Shortcuts => self.render_shortcuts(cx),
@@ -936,7 +965,7 @@ mod env_tests {
 }
 
 /// `text` as a QR code image (dark modules on white, with a quiet zone).
-fn qr_image(text: &str) -> Option<Arc<Image>> {
+pub(crate) fn qr_image(text: &str) -> Option<Arc<Image>> {
     use qrcode::{EcLevel, QrCode, render::svg};
     let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::L).ok()?;
     let svg = code

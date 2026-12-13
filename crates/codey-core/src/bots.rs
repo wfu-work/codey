@@ -272,6 +272,9 @@ pub struct GroupMessage {
     /// Private peer exchanges initiated by this bot while producing this reply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_messages: Vec<PeerExchange>,
+    /// Present when this message originated from an external IM channel (WeChat / Telegram).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_source: Option<crate::threads::ImSource>,
 }
 
 impl GroupMessage {
@@ -287,6 +290,7 @@ impl GroupMessage {
             task: None,
             peer_from: None,
             direct_messages: Vec::new(),
+            im_source: None,
         }
     }
 
@@ -302,6 +306,7 @@ impl GroupMessage {
             task: None,
             peer_from: Some(peer),
             direct_messages: Vec::new(),
+            im_source: None,
         }
     }
 
@@ -324,6 +329,7 @@ impl GroupMessage {
             task: None,
             peer_from: None,
             direct_messages: Vec::new(),
+            im_source: None,
         }
     }
 }

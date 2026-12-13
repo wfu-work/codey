@@ -19,6 +19,7 @@ impl AgentPanel {
         let has_text = !text.trim().is_empty();
         let images = message.images.clone();
         let task = message.task.clone();
+        let im_source = message.im_source.clone();
         let row_group = SharedString::from(format!("bot-user-row-{ix}"));
 
         let hover_actions = (has_text || !images.is_empty()).then(|| {
@@ -81,6 +82,23 @@ impl AgentPanel {
             .flex_col()
             .items_end()
             .gap(layout::SPACE_2)
+            .when_some(im_source, |this, src| {
+                let channel = src.channel_label();
+                let label = if !src.sender_name.trim().is_empty() && src.channel != "wechat" {
+                    format!("{} · {}", src.sender_name.trim(), channel)
+                } else {
+                    format!("{} · {}", t("You"), channel)
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(rems(0.78))
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+            })
             .when_some(task, |this, task_id| {
                 let title = self.s().store.tasks.iter().find(|t| t.id == task_id).map(|t| t.title.clone());
                 this.child(

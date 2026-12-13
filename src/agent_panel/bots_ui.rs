@@ -287,6 +287,87 @@ impl AgentPanel {
         .detach();
     }
 
+    pub(crate) fn open_im_channels_for_bot(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.s().store.bot(&bot_id).cloned() else { return };
+        let title = tf("IM Channels · {name}", &[("name", bot.name.clone())]);
+        let dialog = cx.new(|cx| {
+            crate::im_channel_dialog::ImChannelDialog::new(
+                "bot".into(),
+                bot.id.clone(),
+                bot.name.clone(),
+                bot.device.clone(),
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |popup, _, _| {
+            popup
+                .w(px(crate::im_channel_dialog::WIDTH))
+                .centered()
+                .title(title.clone())
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+    }
+
+    pub(crate) fn open_im_channels_for_group(
+        &mut self,
+        thread_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let info = {
+            let s = self.s();
+            s.thread(thread_id).and_then(|t| {
+                let gid = t.group.as_ref()?.group.clone()?;
+                let name = s
+                    .store
+                    .group(&gid)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| t.title.clone());
+                Some((gid, name, t.machine.clone()))
+            })
+        };
+        let Some((gid, name, device)) = info else { return };
+        let title = tf("IM Channels · {name}", &[("name", name.clone())]);
+        let dialog = cx.new(|cx| {
+            crate::im_channel_dialog::ImChannelDialog::new("group".into(), gid, name, device, cx)
+        });
+        window.open_dialog(cx, move |popup, _, _| {
+            popup
+                .w(px(crate::im_channel_dialog::WIDTH))
+                .centered()
+                .title(title.clone())
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+    }
+
+    /// Local or remote Bots and Groups on `device` (`None` = this device) that
+    /// an IM channel can bind to: `(kind, id, display_name)`.
+    pub(crate) fn im_targets_on_device(&self, device: Option<&str>) -> Vec<(String, String, String)> {
+        let s = self.s();
+        let mut out: Vec<(String, String, String)> = s
+            .store
+            .bots
+            .iter()
+            .filter(|b| b.device.as_deref() == device)
+            .map(|b| ("bot".to_string(), b.id.clone(), b.name.clone()))
+            .collect();
+        out.extend(
+            s.store
+                .groups
+                .iter()
+                .filter(|g| g.device.as_deref() == device)
+                .map(|g| ("group".to_string(), g.id.clone(), g.name.clone())),
+        );
+        out
+    }
+
     /// Send what is in the composer to group chat `id`.
     pub(crate) fn send_to_group(&mut self, id: u64, message: UserMessage, cx: &mut Context<Self>) -> bool {
         let sent = self.hub.update(cx, |hub, cx| hub.send_to_group(id, message, cx));

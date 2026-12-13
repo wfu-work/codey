@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub member_turns: HashMap<u64, (String, usize)>,
     #[serde(default)]
     pub active_peer_exchanges: HashMap<u64, Vec<crate::bots::PeerExchange>>,
+    #[serde(default)]
+    pub group_queued: HashSet<u64>,
     pub pending: HashMap<u64, VecDeque<PendingPrompt>>,
     pub notes: HashMap<u64, String>,
     pub unread: HashSet<u64>,
@@ -139,6 +141,7 @@ pub(super) fn snapshot(s: &Shared, params: &Value, history: &mut DesktopHistory)
         running: s.running.clone(),
         member_turns: s.member_turns.clone(),
         active_peer_exchanges: s.bot_runtime.active_peer_exchanges.clone(),
+        group_queued: s.active_group_queues(),
         pending: s.pending_prompts.clone(),
         notes: s.notes.clone(),
         unread: s.unread.clone(),
@@ -187,6 +190,10 @@ pub fn snapshot_is_local_idle(snapshot: &Snapshot) -> bool {
             .active_peer_exchanges
             .iter()
             .any(|(id, list)| !list.is_empty() && local_threads.contains(id))
+        && !snapshot
+            .group_queued
+            .iter()
+            .any(|id| local_threads.contains(id))
         && !snapshot.background.iter().any(|(id, list)| {
             local_threads.contains(id) && list.iter().any(agl::protocol::BackgroundTask::running)
         })

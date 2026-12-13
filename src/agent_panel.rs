@@ -9,6 +9,7 @@ mod conversation;
 mod machines;
 mod sidebar;
 mod turns;
+mod ui_cards;
 #[cfg(test)]
 mod tests;
 use turns::*;
@@ -36,6 +37,7 @@ use gpui_kit::*;
 
 use std::{cell::{Ref, RefCell, RefMut}, rc::Rc};
 
+use codey_core::ui_cards::{MessageSegment, has_ui_cards, split_message_ui_segments};
 use crate::hub::{Hub, HubEvent, PromptState, Shared};
 
 use crate::{
@@ -208,6 +210,7 @@ pub enum AgentPanelEvent {
     OpenFile { machine: Option<String>, path: PathBuf },
     OpenDirectory { machine: Option<String>, path: PathBuf },
     OpenUrl { machine: Option<String>, url: String },
+    OpenGenerativeUi { thread_id: u64, title: String, card: codey_core::ui_cards::UiCard },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
@@ -287,6 +290,10 @@ pub struct AgentPanel {
     choice_card_drafts: HashMap<(u64, usize), choice_card::ChoiceCardDraft>,
     /// Monotonic revision bumped whenever a choice card's selection/custom input changes.
     choice_card_rev: u64,
+    /// State for declarative `codey-ui` inline cards (secrets, forms, carousels, tables).
+    ui_cards_state: RefCell<ui_cards::UiCardsStore>,
+    /// Bumped whenever a `codey-ui` card updates so virtualized rows re-measure.
+    ui_card_rev: u64,
     /// Threads of closed tabs, most recent last, for reopening.
     closed_tabs: Vec<u64>,
     /// Threads where the user opted to keep full history instead of compacting
@@ -648,6 +655,8 @@ impl AgentPanel {
             open_composer_menus: HashSet::new(),
             choice_card_drafts: HashMap::new(),
             choice_card_rev: 0,
+            ui_cards_state: RefCell::new(ui_cards::UiCardsStore::default()),
+            ui_card_rev: 0,
             closed_tabs: Vec::new(),
             keep_full_history: HashSet::new(),
             sidebar_tab,
@@ -1548,6 +1557,10 @@ impl AgentPanel {
         self.chat_list.set_follow_mode(FollowMode::Tail);
         self.notify_composer(cx);
         cx.notify();
+    }
+
+    pub fn submit_from_surface(&mut self, thread_id: u64, prompt: String, cx: &mut Context<Self>) {
+        self.resume_thread_after_card(thread_id, prompt, cx);
     }
 
     pub(super) fn resume_thread_after_card(&mut self, thread_id: u64, reply: String, cx: &mut Context<Self>) {

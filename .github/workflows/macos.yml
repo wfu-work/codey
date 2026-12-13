@@ -49,10 +49,31 @@ jobs:
           git switch --detach "refs/tags/$TAG"
           # Use the workflow revision's release script for older source tags.
           git restore --source "$GITHUB_SHA" -- scripts/release-mac.sh
-          version=$(cargo pkgid --locked | sed 's/.*[#@]//')
+          version=$(cargo pkgid -p codey --locked | sed 's/.*[#@]//')
           [[ "v$version" == "$TAG" ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        if: vars.IMC_REPO != ''
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        if: vars.IMC_REPO != ''
+        env:
+          IMC_REPO: ${{ vars.IMC_REPO }}
+          IMC_REV: ${{ vars.IMC_REV }}
+        run: |
+          set -euo pipefail
+          imc_dir="$RUNNER_TEMP/imc-src"
+          rm -rf "$imc_dir"
+          git clone --depth 1 "$IMC_REPO" "$imc_dir"
+          if [ -n "$IMC_REV" ]; then
+            git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
+            git -C "$imc_dir" checkout --detach "$IMC_REV"
+          fi
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.version=0.1.0" -o "$RUNNER_TEMP/imc" ./cmd/imc)
+          "$RUNNER_TEMP/imc" version
       - name: Sign and notarize
         env:
           CODEY_APPLE_CERTIFICATE: ${{ secrets.CODEY_APPLE_CERTIFICATE }}
@@ -94,7 +115,7 @@ jobs:
           unset CODEY_APPLE_CERTIFICATE CODEY_APPLE_CERTIFICATE_PASSWORD CODEY_APPLE_API_KEY CODEY_APPLE_API_KEY_ID CODEY_APPLE_API_ISSUER CODEY_SPARKLE_PRIVATE_KEY
 
           umask 022
-          CODEY_NOTARY_KEYCHAIN="$keychain" CODEY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
+          CODEY_IMC_BIN="$RUNNER_TEMP/imc" CODEY_NOTARY_KEYCHAIN="$keychain" CODEY_SPARKLE_KEY_FILE="$signing_dir/sparkle.key" make release-package
       - uses: actions/upload-artifact@v4
         with:
           name: codey-macos-${{ steps.version.outputs.version }}

@@ -408,6 +408,12 @@ impl Workspace {
                     this.agent_panel.update(cx, |panel, cx| panel.navigate(forward, window, cx));
                     this.sync_chrome(cx);
                 }
+                SurfaceHostEvent::SubmitToThread { thread_id, text } => {
+                    let thread_id = *thread_id;
+                    let text = text.clone();
+                    this.agent_panel
+                        .update(cx, |panel, cx| panel.submit_from_surface(thread_id, text, cx));
+                }
             }),
             cx.observe(&surfaces, |_, _, cx| cx.notify()),
             cx.subscribe_in(&terminal_workspace, window, |this, _, event: &TerminalWorkspaceEvent, window, cx| match event {
@@ -763,6 +769,15 @@ impl Workspace {
                 let machine = machine.clone().or(default_machine);
                 self.surfaces.update(cx, |surfaces, cx| {
                     surfaces.open_url_on(machine, url.clone(), window, cx);
+                });
+            }
+            AgentPanelEvent::OpenGenerativeUi { thread_id, title, card } => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                self.close_settings(cx);
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.open_generative_ui(*thread_id, title.clone(), card.clone(), window, cx);
                 });
             }
             AgentPanelEvent::SwitchProject(project) => {

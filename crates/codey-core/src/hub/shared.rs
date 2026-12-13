@@ -39,6 +39,7 @@ impl Shared {
             foreign_prompts: HashMap::new(),
             remote: state::RemoteState::new(),
             bot_runtime: state::BotRuntimeState::new(),
+            client_group_queued: HashSet::new(),
             idle_compacted_turn: HashMap::new(),
         }
     }
@@ -251,9 +252,19 @@ impl Shared {
             || self.pending_prompts.get(&id).and_then(VecDeque::front).is_some_and(PendingPrompt::is_submitted)
     }
 
-    /// Whether no local agent turn, queued prompt, bot reply, background task,
-    /// peer exchange, or scheduled task is currently active on this device.
-    /// Remote threads mirrored from other devices do not count as local work.
+    /// Local/all group thread IDs that currently have queued sequential bot targets.
+    pub fn active_group_queues(&self) -> HashSet<u64> {
+        self.bot_runtime
+            .group_queue
+            .iter()
+            .filter_map(|(&id, q)| (!q.is_empty()).then_some(id))
+            .collect()
+    }
+
+    /// Whether no local agent turn, queued prompt, bot reply, sequential group
+    /// queue, background task, peer exchange, or scheduled task is currently active
+    /// on this device. Remote threads mirrored from other devices do not count as
+    /// local work.
     pub fn is_idle(&self) -> bool {
         let is_local = |id: u64| self.thread(id).is_some_and(|t| t.machine.is_none());
         !self.running.iter().any(|&id| is_local(id))
@@ -262,6 +273,12 @@ impl Shared {
                 .iter()
                 .any(|(&id, q)| !q.is_empty() && is_local(id))
             && !self.member_turns.keys().any(|&id| is_local(id))
+            && !self
+                .bot_runtime
+                .group_queue
+                .iter()
+                .any(|(&id, q)| !q.is_empty() && is_local(id))
+            && !self.client_group_queued.iter().any(|&id| is_local(id))
             && self.scheduler.task_runs.is_empty()
             && !self.store.tasks.iter().any(|task| {
                 task.device.is_none() && task.last_status == crate::tasks::RunStatus::Running

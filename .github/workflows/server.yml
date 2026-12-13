@@ -55,7 +55,7 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
           git switch --detach "refs/tags/$TAG"
-          [[ "v$(cargo pkgid --locked | sed 's/.*[#@]//')" == "$TAG" ]]
+          [[ "v$(cargo pkgid -p codey --locked | sed 's/.*[#@]//')" == "$TAG" ]]
       - name: System libraries
         if: runner.os == 'Linux'
         run: |
@@ -66,6 +66,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: server
+      - uses: actions/setup-go@v5
+        if: vars.IMC_REPO != ''
+        with:
+          go-version: "1.25.0"
+          cache: false
+      - name: Build imc sidecar
+        if: vars.IMC_REPO != ''
+        shell: bash
+        env:
+          IMC_REPO: ${{ vars.IMC_REPO }}
+          IMC_REV: ${{ vars.IMC_REV }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          case "$TARGET" in
+            linux_x86_64)   goos=linux;   goarch=amd64; ext="" ;;
+            linux_aarch64)  goos=linux;   goarch=arm64; ext="" ;;
+            macos_aarch64)  goos=darwin;  goarch=arm64; ext="" ;;
+            macos_x86_64)   goos=darwin;  goarch=amd64; ext="" ;;
+            windows_x86_64) goos=windows; goarch=amd64; ext=".exe" ;;
+            *) echo "unknown target $TARGET" >&2; exit 1 ;;
+          esac
+          imc_dir="$RUNNER_TEMP/imc-src"
+          rm -rf "$imc_dir"
+          git clone --depth 1 "$IMC_REPO" "$imc_dir"
+          if [ -n "$IMC_REV" ]; then
+            git -C "$imc_dir" fetch --depth 1 origin "$IMC_REV"
+            git -C "$imc_dir" checkout --detach "$IMC_REV"
+          fi
+          out="$PWD/target/release/imc${ext}"
+          (cd "$imc_dir" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -ldflags "-s -w -X main.version=0.1.0" -o "$out" ./cmd/imc)
       - name: Build
         shell: bash
         run: |
@@ -93,12 +125,15 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+          VERSION=$(cargo pkgid -p codey --locked | sed 's/.*[#@]//')
           NAME="codey-server_${VERSION}_${{ matrix.target }}.tar.gz"
           mkdir -p target/packages
           binary=codey
-          if [[ "$RUNNER_OS" == Windows ]]; then binary=codey.exe; fi
-          tar -czf "target/packages/$NAME" -C target/release "$binary"
+          imc_bin=imc
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=codey.exe; imc_bin=imc.exe; fi
+          pack_files=("$binary")
+          if [ -f "target/release/$imc_bin" ]; then pack_files+=("$imc_bin"); fi
+          tar -czf "target/packages/$NAME" -C target/release "${pack_files[@]}"
           (cd target/packages && if command -v sha256sum >/dev/null; then sha256sum "$NAME"; else shasum -a 256 "$NAME"; fi > "$NAME.sha256")
       - name: Exercise the Windows installer, live upgrade and logon registration
         if: runner.os == 'Windows'
@@ -147,14 +182,24 @@ jobs:
           security import "$work/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           tar -xzf "${archive[0]}" -C "$work" codey
+          tar -xzf "${archive[0]}" -C "$work" imc 2>/dev/null || true
           codesign --force --options runtime --timestamp --identifier ai.codey.server \
             --keychain "$keychain" --sign "$SIGNING_IDENTITY" "$work/codey"
           codesign --verify --strict "$work/codey"
-          ditto -c -k --keepParent "$work/codey" "$work/server.zip"
+          pack_files=(codey)
+          if [ -f "$work/imc" ]; then
+            codesign --force --options runtime --timestamp --identifier ai.codey.imc \
+              --keychain "$keychain" --sign "$SIGNING_IDENTITY" "$work/imc"
+            codesign --verify --strict "$work/imc"
+            pack_files+=(imc)
+          fi
+          mkdir -p "$work/notary-dir"
+          for f in "${pack_files[@]}"; do cp -p "$work/$f" "$work/notary-dir/$f"; done
+          ditto -c -k --keepParent "$work/notary-dir" "$work/server.zip"
           xcrun notarytool submit "$work/server.zip" --wait --output-format json \
             --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" > "$work/notary.json"
           test "$(plutil -extract status raw -o - "$work/notary.json")" = Accepted
-          tar -czf "${archive[0]}" -C "$work" codey
+          tar -czf "${archive[0]}" -C "$work" "${pack_files[@]}"
           (cd packages && shasum -a 256 *.tar.gz > "$(basename "${archive[0]}").sha256")
       - uses: actions/upload-artifact@v4
         with:

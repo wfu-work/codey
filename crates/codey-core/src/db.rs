@@ -61,7 +61,22 @@ const SCHEMA: &str = "
         UNIQUE (task_id, due_at)
     );
     CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs (task_id, started_at);
+    CREATE TABLE IF NOT EXISTS integrations (
+        provider TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        config TEXT NOT NULL,
+        secrets TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
 ";
+
+#[derive(Clone, Debug)]
+pub struct IntegrationRecord {
+    pub provider: String,
+    pub enabled: bool,
+    pub config: Value,
+    pub secrets: Value,
+}
 
 /// How long a task's runs are kept.
 const RUN_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
@@ -251,6 +266,45 @@ impl Db {
         {
             self.settings.borrow_mut().insert(key.to_string(), digest);
         }
+    }
+
+    pub fn load_integration(&self, provider: &str) -> Option<IntegrationRecord> {
+        let row: (i64, String, String) = self
+            .conn
+            .query_row(
+                "SELECT enabled, config, secrets FROM integrations WHERE provider = ?1",
+                [provider],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()??;
+        Some(IntegrationRecord {
+            provider: provider.to_string(),
+            enabled: row.0 != 0,
+            config: serde_json::from_str(&row.1).unwrap_or(Value::Null),
+            secrets: serde_json::from_str(&row.2).unwrap_or(Value::Null),
+        })
+    }
+
+    pub fn save_integration(
+        &self,
+        provider: &str,
+        enabled: bool,
+        config: &Value,
+        secrets: &Value,
+    ) -> rusqlite::Result<()> {
+        let now = crate::threads::now_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO integrations (provider, enabled, config, secrets, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider) DO UPDATE SET
+                enabled = excluded.enabled,
+                config = excluded.config,
+                secrets = excluded.secrets,
+                updated_at = excluded.updated_at",
+            params![provider, i64::from(enabled), config.to_string(), secrets.to_string(), now],
+        )?;
+        Ok(())
     }
 
     /// Every scheduled task, in the order they were made.

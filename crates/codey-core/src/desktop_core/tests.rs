@@ -297,6 +297,25 @@ fn snapshot_is_local_idle_ignores_remote_work_and_catches_local_work() {
     )
     .unwrap();
     assert!(!snapshot_is_local_idle(&snap));
+    shared.store.tasks.clear();
+
+    // Local bot member turns and sequential group queues block deferred upgrades until finished.
+    shared.member_turns.insert(local_id, ("turn-1".into(), 0));
+    let snap: Snapshot = serde_json::from_value(
+        snapshot(&shared, &json!({}), &mut history).unwrap(),
+    )
+    .unwrap();
+    assert!(!shared.is_idle());
+    assert!(!snapshot_is_local_idle(&snap));
+    shared.member_turns.remove(&local_id);
+
+    shared.client_group_queued.insert(local_id);
+    assert!(!shared.is_idle());
+    shared.client_group_queued.remove(&local_id);
+
+    // Remote group queues never block local idle.
+    shared.client_group_queued.insert(remote_id);
+    assert!(shared.is_idle());
 }
 
 #[test]

@@ -22,16 +22,25 @@ case "$APP" in
     *.app) ;;
     *) echo 'Expected an output path ending in .app' >&2; exit 1 ;;
 esac
-VERSION=$(cargo pkgid --locked | sed 's/.*[#@]//')
+VERSION=$(cargo pkgid -p codey --locked | sed 's/.*[#@]//')
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/codey" "$APP/Contents/MacOS/codey"
+IMC_BIN="${CODEY_IMC_BIN:-$HOME/.codey/bin/imc}"
+if [ -f "$IMC_BIN" ]; then
+    cp "$IMC_BIN" "$APP/Contents/MacOS/imc"
+    chmod +x "$APP/Contents/MacOS/imc"
+fi
 cp "assets/$ICON.icns" "$APP/Contents/Resources/"
 ICON_ENTRY="<key>CFBundleIconFile</key><string>$ICON</string>"
 if [ -d "assets/$ICON.icon" ] && command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
     PARTIAL_PLIST=$(mktemp)
-    xcrun actool "assets/$ICON.icon" \
-        --compile "$APP/Contents/Resources" \
+    case "$APP" in
+        /*) APP_ABS="$APP" ;;
+        *) APP_ABS="$PWD/$APP" ;;
+    esac
+    xcrun actool "$PWD/assets/$ICON.icon" \
+        --compile "$APP_ABS/Contents/Resources" \
         --app-icon "$ICON" \
         --include-all-app-icons \
         --enable-on-demand-resources NO \

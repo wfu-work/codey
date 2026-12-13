@@ -726,6 +726,8 @@ async fn serve(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
 pub async fn answer(method: String, params: Value) -> Result<Value> {
     if crate::live::serves(&method) {
         crate::live::serve(method, params).await
+    } else if method.starts_with("imc.") {
+        crate::imc::serve_sync(&method, params).await
     } else if crate::fs_ops::handles(&method) {
         tokio::task::spawn_blocking(move || crate::fs_ops::serve(&method, params))
             .await

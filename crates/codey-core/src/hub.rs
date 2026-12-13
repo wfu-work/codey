@@ -256,6 +256,9 @@ pub struct Shared {
     pub remote: state::RemoteState,
     /// Group routing state and in-flight peer exchanges.
     pub bot_runtime: state::BotRuntimeState,
+    /// Client-side mirror of server-owned `group_queue` keys (populated from
+    /// `desktop_core::Snapshot` so desktop-side `is_idle()` matches).
+    pub client_group_queued: HashSet<u64>,
     /// Last turn timestamp (`TurnEnd.at`) for which proactive `BeforeCacheExpires`
     /// idle compaction was already dispatched, keyed by thread id.
     idle_compacted_turn: HashMap<u64, u64>,

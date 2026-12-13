@@ -395,13 +395,18 @@ pub(super) fn stacked_avatars<'a>(members: impl Iterator<Item = &'a Bot>, size: 
 
 fn bot_menu(panel: WeakEntity<AgentPanel>, id: String) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let (open, edit, delete) = (panel.clone(), panel.clone(), panel.clone());
-        let (a, c, d) = (id.clone(), id.clone(), id.clone());
+        let (open, edit, im_panel, delete) = (panel.clone(), panel.clone(), panel.clone(), panel.clone());
+        let (a, c, im_id, d) = (id.clone(), id.clone(), id.clone(), id.clone());
         menu.item(crate::style::menu_item_with_icon(t("Open chat"), IconName::MessageCircle).on_click(move |_, window, cx| {
             open.update(cx, |this, cx| this.open_bot(&a, window, cx)).ok();
         }))
         .item(crate::style::menu_item_with_icon(t("Edit bot…"), IconName::Pencil).on_click(move |_, window, cx| {
             edit.update(cx, |this, cx| this.open_bot_dialog(Some(c.clone()), window, cx)).ok();
+        }))
+        .item(crate::style::menu_item_with_icon(t("IM Channels…"), IconName::Send).on_click(move |_, window, cx| {
+            im_panel
+                .update(cx, |this, cx| this.open_im_channels_for_bot(im_id.clone(), window, cx))
+                .ok();
         }))
         .separator()
         .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {
@@ -412,9 +417,14 @@ fn bot_menu(panel: WeakEntity<AgentPanel>, id: String) -> impl Fn(PopupMenu, &mu
 
 fn group_menu(panel: WeakEntity<AgentPanel>, id: u64) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let (edit, delete) = (panel.clone(), panel.clone());
+        let (edit, im_panel, delete) = (panel.clone(), panel.clone(), panel.clone());
         menu.item(crate::style::menu_item_with_icon(t("Edit group chat…"), IconName::UserPlus).on_click(move |_, window, cx| {
             edit.update(cx, |this, cx| this.open_group_dialog(Some(id), window, cx)).ok();
+        }))
+        .item(crate::style::menu_item_with_icon(t("IM Channels…"), IconName::Send).on_click(move |_, window, cx| {
+            im_panel
+                .update(cx, |this, cx| this.open_im_channels_for_group(id, window, cx))
+                .ok();
         }))
         .separator()
         .item(crate::style::menu_item_with_icon(t("Delete…"), IconName::Trash).on_click(move |_, window, cx| {

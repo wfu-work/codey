@@ -30,6 +30,7 @@ WizardStyle=modern
 
 [Files]
 Source: "{#Source}\codey.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Source}\imc.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\target\packages\codey.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

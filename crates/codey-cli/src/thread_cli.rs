@@ -346,7 +346,9 @@ pub fn reply(items: &[ChatItem]) -> String {
     let mut out = Vec::new();
     for item in &items[start..] {
         match item {
-            ChatItem::Assistant(text) => out.push(text.clone()),
+            ChatItem::Assistant(text) => {
+                out.push(codey_core::ui_cards::degrade_ui_cards_to_markdown(text));
+            }
             ChatItem::Error(text) => out.push(format!("error: {text}")),
             _ => {}
         }
@@ -364,7 +366,10 @@ pub fn transcript(items: &[ChatItem]) -> String {
     for item in items {
         match item {
             ChatItem::User(message) => out.push_str(&format!("› {}\n\n", message.text)),
-            ChatItem::Assistant(text) => out.push_str(&format!("{text}\n\n")),
+            ChatItem::Assistant(text) => {
+                let text = codey_core::ui_cards::degrade_ui_cards_to_markdown(text);
+                out.push_str(&format!("{text}\n\n"));
+            }
             ChatItem::Tool { title, .. } => out.push_str(&format!("  · {title}\n")),
             ChatItem::Error(text) => out.push_str(&format!("error: {text}\n\n")),
             ChatItem::Handoff { to_label, .. } => out.push_str(&format!("  → {to_label}\n")),

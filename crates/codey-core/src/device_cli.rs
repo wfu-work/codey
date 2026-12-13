@@ -1271,6 +1271,8 @@ async fn serve_desktop_rpc_with<F, Fut>(
 async fn handle_desktop_method(method: &str, params: Value) -> Result<Value> {
     if method.starts_with("devices.") {
         crate::desktop_devices::serve(method, params).await
+    } else if method.starts_with("imc.") {
+        crate::imc::serve_desktop(method, params).await
     } else if method == "backend.open" {
         crate::agl_bridge::desktop_request(method, params).await
     } else {
@@ -1737,6 +1739,7 @@ mod tests {
                             member_turns: Default::default(),
                             active_peer_exchanges: Default::default(),
                             pending: Default::default(),
+                            group_queued: Default::default(),
                             notes: Default::default(),
                             unread: Default::default(),
                             unloaded_remote: Default::default(),
