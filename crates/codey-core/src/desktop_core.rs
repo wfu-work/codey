@@ -264,16 +264,23 @@ pub fn start(engine: &rt::Model<Engine>) {
             if method == "act" {
                 match serde_json::from_value::<Action>(params) {
                     Ok(action) => {
-                        if let Some(machine) = remote_bot_machine(&engine, &action) {
-                            let engine = engine.clone();
-                            tokio::task::spawn_local(async move {
-                                let result = act_remote_bot(engine, machine, action).await;
+                        match remote_bot_machine(&engine, &action) {
+                            Ok(Some(machine)) => {
+                                let engine = engine.clone();
+                                tokio::task::spawn_local(async move {
+                                    let result = act_remote_bot(engine, machine, action).await;
+                                    let _ = reply.send(result);
+                                });
+                                continue;
+                            }
+                            Ok(None) => {
+                                let result = engine.update(|engine, cx| act(engine, cx, action));
                                 let _ = reply.send(result);
-                            });
-                            continue;
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
                         }
-                        let result = engine.update(|engine, cx| act(engine, cx, action));
-                        let _ = reply.send(result);
                     }
                     Err(err) => {
                         let _ = reply.send(Err(err.into()));

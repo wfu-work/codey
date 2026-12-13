@@ -433,8 +433,12 @@ impl Workspace {
             .on_click(move |_, window, cx| {
                 let _ = workspace.update(cx, |this, cx| {
                     this.set_overview_open(false, cx);
-                    this.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
-                    this.open_settings(&OpenSettings, window, cx);
+                    let machine = this.agent_panel.read(cx).workspace_machine();
+                    this.settings.update(cx, |settings, cx| {
+                        settings.reset_device_filters(machine, cx);
+                        settings.show_workspaces(cx);
+                    });
+                    this.open_settings_view(window, cx);
                 });
             })
             .into_any_element()
@@ -557,10 +561,11 @@ impl Workspace {
                     .into_any_element(),
                 None,
             ),
-            BotModelState::EnableAgents | BotModelState::InstallLocal => {
+            BotModelState::EnableAgents | BotModelState::InstallLocal | BotModelState::NoneInstalled => {
                 let text = match self.agent_panel.read(cx).active_bot_model_state(cx) {
                     BotModelState::EnableAgents => t("Enable an agent first"),
-                    _ => t("Install a local agent first"),
+                    BotModelState::InstallLocal => t("Install a local agent first"),
+                    _ => t("No agent installed"),
                 };
                 let settings_workspace = workspace.clone();
                 custom_row(
@@ -582,22 +587,12 @@ impl Workspace {
                 .on_click(move |_, window, cx| {
                     let _ = settings_workspace.update(cx, |this, cx| {
                         this.set_overview_open(false, cx);
-                        this.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                        this.open_settings(&OpenSettings, window, cx);
+                        let machine = this.agent_panel.read(cx).workspace_machine();
+                        this.settings.update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                        this.open_settings_view(window, cx);
                     });
                 })
             }
-            BotModelState::NoneInstalled => custom_row(
-                "overview-bot-model",
-                Icon::new(IconName::Bot).size(ICON).flex_none().text_color(theme.muted_foreground).into_any_element(),
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(theme.muted_foreground)
-                    .child(t("No agent installed"))
-                    .into_any_element(),
-                None,
-            ),
             BotModelState::Ready { agent, label, effort, running } => {
                 let picker_workspace = workspace.clone();
                 let label_el = div()
@@ -946,7 +941,7 @@ impl Workspace {
                         settings.show_tasks_for(thread_machine.clone(), cx);
                         then(settings, window, cx);
                     });
-                    this.open_settings(&OpenSettings, window, cx);
+                    this.open_settings_view(window, cx);
                 });
             }
         };

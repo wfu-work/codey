@@ -129,6 +129,26 @@ impl Engine {
             }
             return Ok(serde_json::json!({ "bot": updated }));
         }
+        if method == "agents.args_get" {
+            let agent = params["agent"].as_str().ok_or("agent is required")?;
+            let args = self.s().store.agent_args.get(agent).cloned().unwrap_or_default();
+            return Ok(serde_json::json!({ "args": args }));
+        }
+        if method == "agents.args_set" {
+            let agent = params["agent"].as_str().ok_or("agent is required")?;
+            let args: Vec<String> = serde_json::from_value(params["args"].clone()).unwrap_or_default();
+            {
+                let mut s = self.sm();
+                if args.is_empty() {
+                    s.store.agent_args.remove(agent);
+                } else {
+                    s.store.agent_args.insert(agent.to_string(), args);
+                }
+                s.store.save();
+            }
+            cx.notify();
+            return Ok(serde_json::json!({ "ok": true }));
+        }
         if method == "bots.delete" {
             let id = params["id"].as_str().ok_or("id is required")?;
             crate::desktop_core::check_profile_id(id).map_err(|e| format!("{e:#}"))?;

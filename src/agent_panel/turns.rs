@@ -505,7 +505,7 @@ pub(super) fn extract_generated_links(
                         if cached_image_dimensions(&resolved.path).is_some() {
                             push_unique_file(images_out, resolved.path, false);
                         }
-                    } else {
+                    } else if is_deliverable_extension(&resolved.path) {
                         push_unique_file(files_out, resolved.path, false);
                     }
                 }
@@ -547,6 +547,7 @@ pub(super) fn extract_remote_link_candidates(
             Node::Link(link) => {
                 if let Some(resolved) = crate::style::resolve_file_link(&link.url, workspace, true)
                     && !resolved.has_line_anchor
+                    && (is_image_path(&resolved.path) || is_deliverable_extension(&resolved.path))
                 {
                     push_unique_file(out, resolved.path, true);
                 }
@@ -630,20 +631,26 @@ pub(super) fn is_deliverable_extension(path: &std::path::Path) -> bool {
             | "pdf"
             | "csv"
             | "tsv"
+            | "doc"
             | "docx"
+            | "xls"
             | "xlsx"
+            | "ppt"
             | "pptx"
+            | "key"
+            | "pages"
+            | "numbers"
+            | "epub"
             | "txt"
             | "rtf"
     )
 }
 
-/// Extract a written/edited file path from a completed `ChatItem::Tool` item.
+/// Extract a written/edited deliverable file path from a completed `ChatItem::Tool` item.
 pub(super) fn collect_written_file_from_item(
     item: &ChatItem,
     workspace: Option<&std::path::Path>,
     remote: bool,
-    deliverables_only: bool,
     out: &mut Vec<PathBuf>,
 ) {
     let ChatItem::Tool {
@@ -675,10 +682,7 @@ pub(super) fn collect_written_file_from_item(
         };
         resolved = base.join(resolved);
     }
-    if is_image_path(&resolved) {
-        return;
-    }
-    if deliverables_only && !is_deliverable_extension(&resolved) {
+    if is_image_path(&resolved) || !is_deliverable_extension(&resolved) {
         return;
     }
     if !remote && !resolved.is_file() {
@@ -687,9 +691,73 @@ pub(super) fn collect_written_file_from_item(
     push_unique_file(out, resolved, remote);
 }
 
-/// Render clickable file cards under a message. Clicking a card opens the file
-/// in the right-hand Preview surface; local cards also offer a one-click Reveal
-/// in Finder button.
+/// Find the deepest common parent directory of `paths`. Falls back to
+/// `workspace` or the first file's parent when paths only share the filesystem root.
+pub(super) fn common_parent_dir(paths: &[PathBuf], workspace: Option<&std::path::Path>) -> PathBuf {
+    let mut parents = paths
+        .iter()
+        .map(|p| p.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(p.as_path()));
+    let Some(first) = parents.next() else {
+        return workspace.map(PathBuf::from).unwrap_or_default();
+    };
+    let mut common: Vec<std::path::Component<'_>> = first.components().collect();
+    for parent in parents {
+        let matched = common
+            .iter()
+            .zip(parent.components())
+            .take_while(|(a, b)| *a == b)
+            .count();
+        common.truncate(matched);
+        if common.is_empty() {
+            break;
+        }
+    }
+    let dir: PathBuf = common.into_iter().collect();
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return workspace
+            .map(PathBuf::from)
+            .unwrap_or_else(|| first.to_path_buf());
+    }
+    dir
+}
+
+pub(super) fn directory_card_subtitle(
+    dir: &std::path::Path,
+    workspace: Option<&std::path::Path>,
+    is_local: bool,
+) -> String {
+    if let Some(root) = workspace
+        && let Ok(rel) = dir.strip_prefix(root)
+    {
+        if rel.as_os_str().is_empty() {
+            return root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| root.display().to_string());
+        }
+        return rel.display().to_string();
+    }
+    if is_local
+        && let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        && let Ok(rel) = dir.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    dir.display().to_string()
+}
+
+/// Render clickable file cards under a message.
+///
+/// - 1–2 deliverable files: show individual file cards (clicking opens the file
+///   in the right-hand Preview surface; local cards also offer Reveal in Finder).
+/// - 3+ deliverable files: collapse into a single summary card (`xxx 等 N 个文件`)
+///   whose click opens their common directory in the right-hand Files panel.
 pub(super) fn render_file_cards(
     id_prefix: &'static str,
     ix: usize,
@@ -699,15 +767,112 @@ pub(super) fn render_file_cards(
     panel: WeakEntity<AgentPanel>,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
-    const MAX_CARDS: usize = 8;
+    const COLLAPSE_AT: usize = 3;
     let is_local = machine.is_none();
+    if paths.len() >= COLLAPSE_AT {
+        let first_name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| paths[0].display().to_string());
+        let title = tf(
+            "{name} ({count} files)",
+            &[("name", first_name), ("count", paths.len().to_string())],
+        );
+        let target_dir = common_parent_dir(paths, workspace);
+        let subtitle = directory_card_subtitle(&target_dir, workspace, is_local);
+        let open_dir = target_dir.clone();
+        let card_machine = machine;
+        let card_panel = panel;
+
+        return div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(layout::SPACE_2)
+            .child(
+                div()
+                    .id((id_prefix, ix * 64))
+                    .min_w(px(210.))
+                    .max_w(px(360.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme.list_hover).border_color(theme.foreground.opacity(0.2)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(move |_, _, cx| {
+                        let _ = card_panel.update(cx, |_, cx| {
+                            cx.emit(AgentPanelEvent::OpenDirectory {
+                                machine: card_machine.clone(),
+                                path: open_dir.clone(),
+                            });
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(ICON)
+                                    .text_color(theme.foreground.opacity(0.8)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(ICON)
+                            .flex_none()
+                            .text_color(theme.muted_foreground.opacity(0.7)),
+                    ),
+            )
+            .into_any_element();
+    }
+
     let reveal_tooltip = crate::surfaces::preview::reveal_label();
     div()
         .w_full()
         .flex()
         .flex_wrap()
         .gap(layout::SPACE_2)
-        .children(paths.iter().take(MAX_CARDS).enumerate().map(|(n, path)| {
+        .children(paths.iter().enumerate().map(|(n, path)| {
             let open_path = path.clone();
             let reveal_path = path.clone();
             let card_machine = machine.clone();

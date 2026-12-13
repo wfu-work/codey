@@ -186,17 +186,20 @@ impl AgentPanel {
                 cx.notify();
                 return;
             }
-            BotDialogEvent::OpenAgentSettings => {
+            BotDialogEvent::OpenAgentSettings(machine) => {
                 window.close_dialog(cx);
                 self.bot_dialog = None;
-                cx.emit(super::AgentPanelEvent::OpenAgentSettings);
+                cx.emit(super::AgentPanelEvent::OpenAgentSettings(machine.clone()));
                 cx.notify();
                 return;
             }
-            BotDialogEvent::SignIn(command) => {
+            BotDialogEvent::SignIn { machine, command } => {
                 window.close_dialog(cx);
                 self.bot_dialog = None;
-                cx.emit(super::AgentPanelEvent::RunInTerminal(command.clone()));
+                cx.emit(super::AgentPanelEvent::RunInTerminal {
+                    machine: machine.clone(),
+                    command: command.clone(),
+                });
                 cx.notify();
                 return;
             }

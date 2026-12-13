@@ -37,9 +37,11 @@ mod remote_tests {
             "mini".into(),
             std::future::ready(Ok(Some(cwd.clone()))),
             None,
+            None,
             size,
             term.clone(),
             listener,
+            None,
             from_view,
         ));
 
@@ -73,9 +75,11 @@ mod remote_tests {
             "mini".into(),
             std::future::ready(Ok(None)),
             None,
+            None,
             size,
             term.clone(),
             listener,
+            None,
             from_view,
         )
         .await;
@@ -276,14 +280,36 @@ mod shell_command_tests {
     use super::super::remote::{
         InitialResize, ReplayPlan, apply_replay, parse_replay_plan, wait_initial_resize,
     };
-    use super::super::{RemoteMsg, TermSize, shell_command};
+    use super::super::{RemoteMsg, TermSize, shell_command_for};
 
     #[cfg(not(windows))]
     #[test]
     fn quotes_the_program_and_sets_env() {
         let env = vec![("API_KEY".to_string(), "it's".to_string())];
-        assert_eq!(shell_command("/opt/my agent/codex", &["login"], &env), r"API_KEY='it'\''s' '/opt/my agent/codex' login");
-        assert_eq!(shell_command("/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
+        assert_eq!(
+            shell_command_for(None, "/opt/my agent/codex", &["login"], &env),
+            r"API_KEY='it'\''s' '/opt/my agent/codex' login"
+        );
+        assert_eq!(shell_command_for(None, "/usr/bin/agy", &[], &[]), "'/usr/bin/agy'");
+    }
+
+    #[test]
+    fn shell_command_for_quotes_posix_and_windows_remote_paths() {
+        let posix = shell_command_for(
+            Some("mini"),
+            "/usr/local/bin/kiro-cli",
+            &["login"],
+            &[("FOO".into(), "a'b".into())],
+        );
+        assert_eq!(posix, r#"FOO='a'\''b' '/usr/local/bin/kiro-cli' login"#);
+
+        let win = shell_command_for(
+            Some("winbox"),
+            r"C:\Users\u\AppData\Roaming\npm\codex.cmd",
+            &["login"],
+            &[("FOO".into(), "bar".into())],
+        );
+        assert_eq!(win, r"$env:FOO='bar'; & 'C:\Users\u\AppData\Roaming\npm\codex.cmd' login");
     }
 
     #[test]

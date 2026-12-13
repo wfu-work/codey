@@ -497,6 +497,8 @@ pub fn serves(method: &str) -> bool {
             | "bots.stop"
             | "bots.peer_message"
             | "bots.record_peer_exchange"
+            | "agents.args_get"
+            | "agents.args_set"
             | "groups.save"
             | "groups.current"
             | "tasks.list"
@@ -1231,5 +1233,17 @@ mod tests {
         assert_eq!(follower.reach_of("m1", false), Reach::Connected);
         follower.mark_applied("m1", &t);
         follower.forget_thread("m1", t.id);
+    }
+
+    #[test]
+    fn serves_includes_cross_device_bot_and_agent_methods() {
+        for method in [
+            "bots.chat",
+            "bots.send",
+            "agents.args_get",
+            "agents.args_set",
+        ] {
+            assert!(serves(method), "live::serves must accept {method}");
+        }
     }
 }

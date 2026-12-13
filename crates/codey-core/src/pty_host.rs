@@ -1341,7 +1341,12 @@ pub async fn serve(mut ws: WebSocketStream<TcpStream>) {
             }
         };
         let size = (cells(&open["cols"], 80), cells(&open["rows"], 24));
-        shell::run(ws, cwd, size).await;
+        let command = open["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        shell::run(ws, cwd, size, command).await;
         return;
     }
 
@@ -1727,7 +1732,12 @@ fn build_windows_env_entries(
 mod shell {
     use super::*;
 
-    pub async fn run(mut ws: WebSocketStream<TcpStream>, _cwd: Option<std::path::PathBuf>, _size: (u16, u16)) {
+    pub async fn run(
+        mut ws: WebSocketStream<TcpStream>,
+        _cwd: Option<std::path::PathBuf>,
+        _size: (u16, u16),
+        _command: Option<String>,
+    ) {
         let error = "that device cannot share its terminal yet";
         let _ = ws.send(Message::Text(json!({ "error": error }).to_string().into())).await;
     }
@@ -2087,7 +2097,6 @@ mod shell {
                 }
             }
 
-            #[allow(dead_code)]
             pub(super) fn wait_success(&mut self) -> Option<bool> {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 loop {
@@ -2399,7 +2408,6 @@ mod shell {
                 None
             }
 
-            #[allow(dead_code)]
             pub(super) fn wait_success(&mut self) -> Option<bool> {
                 // SAFETY: `self.process` is a valid process handle.
                 let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 2_000) };
@@ -2564,9 +2572,15 @@ mod shell {
         spawn_inner(cwd, size, extra_env, None)
     }
 
-    pub async fn run(ws: WebSocketStream<TcpStream>, cwd: Option<PathBuf>, size: (u16, u16)) {
+    pub async fn run(
+        ws: WebSocketStream<TcpStream>,
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        command: Option<String>,
+    ) {
         let (mut sink, mut stream) = ws.split();
-        let (pty, mut reader, mut writer) = match spawn_inner(cwd, size, &[], None) {
+        let has_command = command.is_some();
+        let (mut pty, mut reader, mut writer) = match spawn_inner(cwd, size, &[], command.as_deref()) {
             Ok(spawned) => spawned,
             Err(err) => {
                 let _ = ws_send(&mut sink, Message::Text(json!({ "error": format!("{err:#}") }).to_string().into())).await;
@@ -2574,7 +2588,12 @@ mod shell {
                 return;
             }
         };
-        if !ws_send(&mut sink, Message::Text(json!({ "ok": true }).to_string().into())).await {
+        let ok_reply = if has_command {
+            json!({ "ok": true, "command": true })
+        } else {
+            json!({ "ok": true })
+        };
+        if !ws_send(&mut sink, Message::Text(ok_reply.to_string().into())).await {
             drop(reader);
             drop(writer);
             tokio::task::spawn_blocking(move || drop(pty));
@@ -2611,6 +2630,7 @@ mod shell {
             }
         });
 
+        let mut exited_naturally = false;
         loop {
             tokio::select! {
                 chunk = out_rx.recv() => match chunk {
@@ -2620,8 +2640,7 @@ mod shell {
                         }
                     }
                     None => {
-                        let _ = ws_send(&mut sink, Message::Text(json!({ "exit": true }).to_string().into())).await;
-                        ws_close(&mut sink).await;
+                        exited_naturally = true;
                         break;
                     }
                 },
@@ -2652,8 +2671,25 @@ mod shell {
         // thread unblocks immediately (important for Windows ConPTY teardown).
         drop(out_rx);
         drop(in_tx);
-        // Hangs the shell up and waits for it: off the runtime's threads.
-        tokio::task::spawn_blocking(move || drop(pty));
+        if exited_naturally {
+            let success = tokio::task::spawn_blocking(move || {
+                let s = pty.wait_success();
+                drop(pty);
+                s
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = ws_send(
+                &mut sink,
+                Message::Text(json!({ "exit": true, "success": success }).to_string().into()),
+            )
+            .await;
+            ws_close(&mut sink).await;
+        } else {
+            // Hangs the shell up and waits for it: off the runtime's threads.
+            tokio::task::spawn_blocking(move || drop(pty));
+        }
     }
 
     // ---- Persistent Multiplexer Sessions (Rex-style) ------------------------

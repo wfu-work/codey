@@ -515,7 +515,7 @@ mod group_tests {
             &mut files,
         );
         assert_eq!(imgs, vec![img]);
-        assert_eq!(files, vec![doc]);
+        assert_eq!(files, vec![doc.clone()]);
 
         // 3. Even with a mutating tool, files whose mtime is outside the turn window are ignored.
         let old_scope = TurnGenerationScope::from_slice(&mutating_items, Some(now.saturating_sub(3600)), Some(5000), false);
@@ -549,7 +549,96 @@ mod group_tests {
             vec![Some(1700000123), None, None, None]
         );
 
+        // 5. Code files (.rs, .ts, .py) are excluded from written-file cards and link extraction.
+        let code_file = dir.join("computer.rs");
+        std::fs::write(&code_file, "fn main() {}\n").unwrap();
+        let edit_code = ChatItem::Tool {
+            id: "5".into(),
+            title: "Edit".into(),
+            detail: Some("computer.rs".into()),
+            path: Some(code_file.clone()),
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let edit_doc = ChatItem::Tool {
+            id: "6".into(),
+            title: "Write".into(),
+            detail: Some("说明.md".into()),
+            path: Some(doc.clone()),
+            output: None,
+            status: ToolStatus::Done,
+            code: None,
+            images: Vec::new(),
+        };
+        let mut written = Vec::new();
+        super::collect_written_file_from_item(&edit_code, Some(&dir), false, &mut written);
+        super::collect_written_file_from_item(&edit_doc, Some(&dir), false, &mut written);
+        assert_eq!(written, vec![doc.clone()]);
+
+        let (mut code_imgs, mut code_files) = (Vec::new(), Vec::new());
+        extract_generated_links(
+            "Updated [computer.rs](computer.rs) and [说明.md](说明.md)",
+            Some(&dir),
+            gen_scope,
+            &mut code_imgs,
+            &mut code_files,
+        );
+        assert!(code_imgs.is_empty());
+        assert_eq!(code_files, vec![doc.clone()]);
+
+        let mut remote_code = Vec::new();
+        super::extract_remote_link_candidates(
+            "Changed [daemon.rs](src/daemon.rs) and [deck.ppt](out/deck.ppt)",
+            Some(std::path::Path::new("/remote/ws")),
+            &mut remote_code,
+        );
+        assert_eq!(remote_code, vec![std::path::PathBuf::from("/remote/ws/out/deck.ppt")]);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_file_summary_computes_common_directory_and_subtitle() {
+        use super::{common_parent_dir, directory_card_subtitle};
+        use std::path::{Path, PathBuf};
+
+        let ws = Path::new("/Users/dev/project");
+        let same_dir = vec![
+            PathBuf::from("/Users/dev/project/docs/a.md"),
+            PathBuf::from("/Users/dev/project/docs/b.html"),
+            PathBuf::from("/Users/dev/project/docs/c.pdf"),
+        ];
+        let common = common_parent_dir(&same_dir, Some(ws));
+        assert_eq!(common, PathBuf::from("/Users/dev/project/docs"));
+        assert_eq!(directory_card_subtitle(&common, Some(ws), true), "docs");
+
+        let nested = vec![
+            PathBuf::from("/Users/dev/project/out/slides/a.pptx"),
+            PathBuf::from("/Users/dev/project/out/reports/b.html"),
+            PathBuf::from("/Users/dev/project/out/c.md"),
+        ];
+        let common_nested = common_parent_dir(&nested, Some(ws));
+        assert_eq!(common_nested, PathBuf::from("/Users/dev/project/out"));
+        assert_eq!(directory_card_subtitle(&common_nested, Some(ws), true), "out");
+
+        let root_spread = vec![
+            PathBuf::from("/Users/dev/project/a.md"),
+            PathBuf::from("/Users/dev/project/docs/b.md"),
+            PathBuf::from("/Users/dev/project/slides/c.pptx"),
+        ];
+        let common_root = common_parent_dir(&root_spread, Some(ws));
+        assert_eq!(common_root, PathBuf::from("/Users/dev/project"));
+        assert_eq!(directory_card_subtitle(&common_root, Some(ws), true), "project");
+
+        // Disjoint roots fall back to workspace instead of filesystem root "/".
+        let disjoint = vec![
+            PathBuf::from("/tmp/a.md"),
+            PathBuf::from("/var/b.html"),
+            PathBuf::from("/opt/c.pdf"),
+        ];
+        assert_eq!(common_parent_dir(&disjoint, Some(ws)), PathBuf::from("/Users/dev/project"));
     }
 }
 

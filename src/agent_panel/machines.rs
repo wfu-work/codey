@@ -249,11 +249,6 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Whether an agent is offered for threads on this device (Settings → Agents).
-    pub fn agent_enabled(&self, agent: &str) -> bool {
-        self.agent_enabled_on(None, agent)
-    }
-
     /// Whether an agent is offered for threads on `machine` (`None` is this device).
     pub fn agent_enabled_on(&self, machine: Option<&str>, agent: &str) -> bool {
         self.s().store.is_agent_enabled_for(machine, agent)
@@ -292,10 +287,6 @@ impl AgentPanel {
             Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
             None => agent.to_string(),
         }
-    }
-
-    pub fn set_agent_enabled(&mut self, agent: &str, enabled: bool, cx: &mut Context<Self>) {
-        self.set_agent_enabled_on(None, agent, enabled, cx);
     }
 
     pub fn set_agent_enabled_on(&mut self, machine: Option<&str>, agent: &str, enabled: bool, cx: &mut Context<Self>) {
@@ -488,21 +479,24 @@ impl AgentPanel {
                     self.focus_composer(window, cx);
                 }
             }
-            ModelPickerEvent::OpenAgentSettings => {
+            ModelPickerEvent::OpenAgentSettings(machine) => {
                 self.picker_open = false;
                 if self.overview_picker_open {
                     self.overview_picker_open = false;
                     cx.emit(AgentPanelEvent::CloseOverview);
                 }
-                cx.emit(AgentPanelEvent::OpenAgentSettings);
+                cx.emit(AgentPanelEvent::OpenAgentSettings(machine.clone()));
             }
-            ModelPickerEvent::SignIn { command } => {
+            ModelPickerEvent::SignIn { machine, command } => {
                 self.picker_open = false;
                 if self.overview_picker_open {
                     self.overview_picker_open = false;
                     cx.emit(AgentPanelEvent::CloseOverview);
                 }
-                cx.emit(AgentPanelEvent::RunInTerminal(command.clone()));
+                cx.emit(AgentPanelEvent::RunInTerminal {
+                    machine: machine.clone(),
+                    command: command.clone(),
+                });
             }
             ModelPickerEvent::ToggleFavorite { agent, model } => {
                 let key = (agent.clone(), model.clone());
@@ -643,7 +637,7 @@ impl AgentPanel {
         } else if self.composer_selection(self.active_thread().as_deref()).0.is_some() {
             self.set_picker_open(true, window, cx);
         } else {
-            cx.emit(AgentPanelEvent::OpenAgentSettings);
+            cx.emit(AgentPanelEvent::OpenAgentSettings(self.agents_machine.clone()));
         }
     }
 

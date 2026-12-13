@@ -15,6 +15,7 @@ pub fn run(args: &[String]) -> i32 {
     let result = match args.get(1).map(String::as_str) {
         Some("install") => install().map(|_| {
             let _ = std::fs::remove_file(opt_out());
+            crate::cli_install::sync_global_integrations();
         }),
         Some("uninstall") => uninstall().and_then(|_| {
             std::fs::create_dir_all(crate::paths::home())?;
@@ -76,6 +77,7 @@ pub fn start_for_desktop() -> Result<bool> {
         }
     }
     install()?;
+    crate::cli_install::sync_global_integrations();
     Ok(true)
 }
 

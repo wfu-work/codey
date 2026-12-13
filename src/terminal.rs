@@ -207,11 +207,20 @@ pub struct TerminalView {
     _events_task: Task<()>,
 }
 
-/// A command line for this device's shell (PowerShell on Windows, `sh`
-/// elsewhere) that starts `program` with `args`, and `env` set for it alone.
-pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String)]) -> String {
+/// A command line for `machine`'s shell (PowerShell on Windows, `sh` elsewhere)
+/// that starts `program` with `args`, and `env` set for it alone.
+pub(crate) fn shell_command_for(
+    machine: Option<&str>,
+    program: &str,
+    args: &[&str],
+    env: &[(String, String)],
+) -> String {
+    let is_windows = match machine {
+        None => cfg!(windows),
+        Some(_) => program.contains('\\') || program.as_bytes().get(1) == Some(&b':'),
+    };
     let quote = |s: &str| {
-        if cfg!(windows) {
+        if is_windows {
             format!("'{}'", s.replace('\'', "''"))
         } else {
             format!("'{}'", s.replace('\'', r"'\''"))
@@ -219,13 +228,13 @@ pub(crate) fn shell_command(program: &str, args: &[&str], env: &[(String, String
     };
     let mut line = String::new();
     for (name, value) in env {
-        if cfg!(windows) {
+        if is_windows {
             line.push_str(&format!("$env:{name}={}; ", quote(value)));
         } else {
             line.push_str(&format!("{name}={} ", quote(value)));
         }
     }
-    if cfg!(windows) {
+    if is_windows {
         line.push_str("& ");
     }
     line.push_str(&quote(program));
@@ -278,6 +287,52 @@ impl TerminalView {
         #[cfg(not(windows))]
         let shell = tty::Shell::new("/bin/sh".into(), vec!["-c".into(), command]);
         Self::local(Some(crate::paths::home()), Some(shell), Vec::new(), cx)
+    }
+
+    /// Run a one-shot install/update/uninstall command on `machine` (`None` = this device),
+    /// emitting [`TerminalExited`] with the command's exit status when it finishes.
+    pub(crate) fn installer_on(
+        machine: Option<String>,
+        command: String,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let Some(machine) = machine else {
+            return Self::installer(command, cx);
+        };
+        if let Some((program, args, env)) = crate::ssh::shell_with_command(&machine, &command, false) {
+            return Self::local_with_machine(
+                Some(machine),
+                None,
+                Some(tty::Shell::new(program, args)),
+                env,
+                cx,
+            );
+        }
+        Ok(Self::remote_with_command(machine, None, None, None, Some((command, false)), cx))
+    }
+
+    /// Open an interactive shell on `machine`, optionally running `command` immediately
+    /// while keeping the shell open for follow-up commands.
+    pub(crate) fn remote_interactive(
+        machine: String,
+        command: Option<String>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        if let Some(cmd) = command.as_deref() {
+            if let Some((program, args, env)) = crate::ssh::shell_with_command(&machine, cmd, true)
+                && let Ok(view) = Self::local_with_machine(
+                    Some(machine.clone()),
+                    None,
+                    Some(tty::Shell::new(program, args)),
+                    env,
+                    cx,
+                )
+            {
+                return view;
+            }
+            return Self::remote_with_command(machine, None, None, None, Some((cmd.to_string(), true)), cx);
+        }
+        Self::remote(machine, None, None, None, cx)
     }
 
     fn local(cwd: Option<PathBuf>, shell: Option<tty::Shell>, extra_env: Vec<(String, String)>, cx: &mut App) -> anyhow::Result<Entity<Self>> {
@@ -348,6 +403,17 @@ impl TerminalView {
             && let Ok(view) = Self::local_with_machine(Some(machine.clone()), None, Some(tty::Shell::new(program, args)), env, cx) {
                 return view;
             }
+        Self::remote_with_command(machine, cwd, bot, thread, None, cx)
+    }
+
+    fn remote_with_command(
+        machine: String,
+        cwd: Option<PathBuf>,
+        bot: Option<String>,
+        thread: Option<u64>,
+        command: Option<(String, bool)>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let size = TermSize {
             columns: 80,
             lines: 24,
@@ -355,6 +421,7 @@ impl TerminalView {
             cell_height: line_height(cx.theme().font_size),
         };
         let (tx, rx) = mpsc::unbounded();
+        let (exit_tx, exit_rx) = mpsc::unbounded();
         let listener = Listener::new(tx);
         let wakeup_pending = listener.wakeup_pending.clone();
         let config = term::Config {
@@ -381,12 +448,25 @@ impl TerminalView {
             device,
             resolve_cwd,
             bot,
+            command,
             size,
             term.clone(),
             listener,
+            Some(exit_tx),
             from_view,
         ));
-        Self::build(term, Link::Remote(to_remote), view_machine, size, rx, wakeup_pending, cx)
+        Self::build_with_channels(
+            term,
+            Link::Remote(to_remote),
+            view_machine,
+            size,
+            rx,
+            wakeup_pending,
+            None,
+            None,
+            Some(exit_rx),
+            cx,
+        )
     }
 
     /// Attach to (or create) a persistent multiplexer session on this device
@@ -449,6 +529,7 @@ impl TerminalView {
             wakeup_pending,
             Some(meta_rx),
             Some(reconnecting_rx),
+            None,
             cx,
         ))
     }
@@ -462,7 +543,7 @@ impl TerminalView {
         wakeup_pending: Arc<AtomicBool>,
         cx: &mut App,
     ) -> Entity<Self> {
-        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, None, None, cx)
+        Self::build_with_channels(term, link, machine, size, rx, wakeup_pending, None, None, None, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -475,9 +556,24 @@ impl TerminalView {
         wakeup_pending: Arc<AtomicBool>,
         meta_rx: Option<mpsc::UnboundedReceiver<crate::pty_host::MuxMeta>>,
         reconnecting_rx: Option<mpsc::UnboundedReceiver<bool>>,
+        remote_exit_rx: Option<mpsc::UnboundedReceiver<Option<bool>>>,
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
+            if let Some(mut remote_exit_rx) = remote_exit_rx {
+                cx.spawn(async move |this, cx| {
+                    if let Some(success) = remote_exit_rx.next().await {
+                        let _ = this.update(cx, |this: &mut Self, cx| {
+                            if !this.exited {
+                                this.exited = true;
+                                cx.emit(TerminalExited { success });
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
             if let Some(mut reconnecting_rx) = reconnecting_rx {
                 cx.spawn(async move |this, cx| {
                     while let Some(mut reconnecting) = reconnecting_rx.next().await {

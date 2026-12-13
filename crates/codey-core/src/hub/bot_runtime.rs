@@ -148,10 +148,10 @@ impl Engine {
             self.remove_thread(thread, false, cx);
         }
         let mut s = self.sm();
-        s.store.bots.retain(|b| b.id != id);
+        s.store.bots.retain(|b| !(b.device.is_none() && b.id == id));
         // Its memory, its chats' folders and their transcripts.
         let _ = std::fs::remove_dir_all(crate::paths::bot_dir(id));
-        for thread in s.store.threads.iter_mut() {
+        for thread in s.store.threads.iter_mut().filter(|t| t.machine.is_none()) {
             if let Some(group) = &mut thread.group {
                 if group.bots.iter().any(|bot| bot == id) { cx.emit(HubEvent::ThreadChanged(thread.id)); }
                 group.bots.retain(|b| b != id);
@@ -159,8 +159,8 @@ impl Engine {
                 group.seen.remove(id);
             }
         }
-        let bots = s.store.bots.clone();
-        for group in s.store.groups.iter_mut().filter(|g| g.bots.iter().any(|b| b == id)) {
+        let bots: Vec<Bot> = s.store.bots.iter().filter(|b| b.device.is_none()).cloned().collect();
+        for group in s.store.groups.iter_mut().filter(|g| g.device.is_none() && g.bots.iter().any(|b| b == id)) {
             group.bots.retain(|b| b != id);
             bots::write_group_profile(group, &bots);
         }
@@ -224,7 +224,12 @@ impl Engine {
     pub fn apply_remote_bot(&mut self, machine: String, mut bot: Bot, cx: &mut Cx<Self>) {
         bot.device = Some(machine.clone());
         let mut s = self.sm();
-        let previous = match s.store.bots.iter_mut().find(|b| b.id == bot.id) {
+        let previous = match s
+            .store
+            .bots
+            .iter_mut()
+            .find(|b| b.id == bot.id && b.device.as_deref() == Some(machine.as_str()))
+        {
             Some(existing) => Some(std::mem::replace(existing, bot.clone())),
             None => {
                 s.store.bots.insert(0, bot.clone());
@@ -234,6 +239,7 @@ impl Engine {
         let model_changed = previous
             .as_ref()
             .is_some_and(|old| old.agent != bot.agent || old.model != bot.model || old.effort != bot.effort);
+        let access_changed = previous.as_ref().is_some_and(|old| old.access != bot.access);
         let mut changed_threads = Vec::new();
         for thread in s.store.threads.iter_mut().filter(|t| {
             t.machine.as_deref() == Some(machine.as_str())
@@ -244,6 +250,9 @@ impl Engine {
             if model_changed && !bot.agent.is_empty() {
                 set_bot_model(thread, &bot.agent, &bot.model);
                 thread.effort.clone_from(&bot.effort);
+            }
+            if access_changed && !bot.access.is_empty() {
+                thread.access.clone_from(&bot.access);
             }
             changed_threads.push(thread.id);
         }
@@ -270,7 +279,24 @@ impl Engine {
         }
         let mut s = self.sm();
         s.store.bots.retain(|b| !(b.id == id && b.device.as_deref() == Some(machine)));
+        let mut changed_groups = Vec::new();
+        for thread in s.store.threads.iter_mut().filter(|t| t.machine.as_deref() == Some(machine)) {
+            if let Some(group) = &mut thread.group {
+                if group.bots.iter().any(|b| b == id) {
+                    changed_groups.push(thread.id);
+                }
+                group.bots.retain(|b| b != id);
+                group.members.remove(id);
+                group.seen.remove(id);
+            }
+        }
+        for group in s.store.groups.iter_mut().filter(|g| g.device.as_deref() == Some(machine)) {
+            group.bots.retain(|b| b != id);
+        }
         drop(s);
+        for tid in changed_groups {
+            cx.emit(HubEvent::ThreadChanged(tid));
+        }
         cx.notify();
     }
 
@@ -303,7 +329,12 @@ impl Engine {
         group.device = Some(machine.clone());
         {
             let mut s = self.sm();
-            match s.store.groups.iter_mut().find(|g| g.id == group.id) {
+            match s
+                .store
+                .groups
+                .iter_mut()
+                .find(|g| g.id == group.id && g.device.as_deref() == Some(machine.as_str()))
+            {
                 Some(existing) => *existing = group,
                 None => s.store.groups.insert(0, group),
             }
@@ -323,18 +354,26 @@ impl Engine {
     pub fn save_group(&mut self, group: bots::Group, workspace: Option<String>, cx: &mut Cx<Self>) -> u64 {
         let (chat, gone) = {
             let mut s = self.sm();
-            let old = s.store.group(&group.id).cloned();
-            match s.store.groups.iter_mut().find(|g| g.id == group.id) {
+            let old = s.store.groups.iter().find(|g| g.device.is_none() && g.id == group.id).cloned();
+            match s.store.groups.iter_mut().find(|g| g.device.is_none() && g.id == group.id) {
                 Some(slot) => *slot = group.clone(),
                 None => s.store.groups.insert(0, group.clone()),
             }
-            let members: Vec<Bot> = group.bots.iter().filter_map(|b| s.store.bot(b).cloned()).collect();
+            let members: Vec<Bot> = group
+                .bots
+                .iter()
+                .filter_map(|b| s.store.bot(b).filter(|bot| bot.device.is_none()).cloned())
+                .collect();
             bots::write_group_profile(&group, &members);
             let existing = s
                 .store
                 .threads
                 .iter()
-                .find(|t| t.is_group_chat() && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.id.as_str()))
+                .find(|t| {
+                    t.machine.is_none()
+                        && t.is_group_chat()
+                        && t.group.as_ref().and_then(|c| c.group.as_deref()) == Some(group.id.as_str())
+                })
                 .map(|t| t.id);
             match existing {
                 None => {

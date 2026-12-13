@@ -142,6 +142,7 @@ impl Section {
 
 /// The agent settings being edited.
 struct AgentEditor {
+    device: Option<String>,
     id: String,
     source: Option<String>,
     new_protocol: Option<agl::agents::Protocol>,
@@ -156,6 +157,10 @@ struct AgentEditor {
     /// Whether that executable was chosen here, not found on the PATH.
     custom_command: bool,
     original_env: Vec<(String, String)>,
+    original_args: Vec<String>,
+    editable: bool,
+    builtin: bool,
+    loading: bool,
     icon: IconChoice,
     error: Option<String>,
     saving: bool,
@@ -216,6 +221,7 @@ enum AgentOperationKind {
 /// An install, update or uninstall command from agl, running in a terminal
 /// under the agent's row.
 struct AgentOperation {
+    device: Option<String>,
     agent: String,
     kind: AgentOperationKind,
     command: String,
@@ -564,12 +570,24 @@ impl Settings {
             }))
     }
 
-    pub(crate) fn show_agents(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_agents_for(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if self.agent_device != machine {
+            self.agent_device = machine;
+            self.reset_agent_state();
+        }
         self.select_section(Section::Agents, cx);
     }
 
     pub(crate) fn show_workspaces(&mut self, cx: &mut Context<Self>) {
         self.select_section(Section::Workspaces, cx);
+    }
+
+    fn reset_agent_state(&mut self) {
+        self.agent_editor = None;
+        self.agent_tests.clear();
+        self.agent_operation = None;
+        self.agent_updates = AgentUpdates::Unchecked;
+        self.agent_uninstall = None;
     }
 
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -582,7 +600,13 @@ impl Settings {
     }
 
     pub(crate) fn reset_device_filters(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
-        self.agent_device = machine.clone();
+        if self.agent_editor.is_none()
+            && self.agent_operation.as_ref().is_none_or(|op| op.finished)
+            && self.agent_device != machine
+        {
+            self.agent_device = machine.clone();
+            self.reset_agent_state();
+        }
         if self.workspace_editor.is_none() {
             self.workspace_device = machine.clone();
         }
@@ -618,9 +642,15 @@ impl Settings {
                         }
                     }
                 }
-                // Only the devices online now, as for agents: a workspace
-                // added through another route to one shows under it.
-                DeviceFilter::Workspaces | DeviceFilter::Agents => {}
+                DeviceFilter::Workspaces => {
+                    for w in panel.workspaces() {
+                        if let Some(id) = w.device {
+                            let name = panel.machine_name(&id, w.device_name.as_deref());
+                            add(id, name);
+                        }
+                    }
+                }
+                DeviceFilter::Agents => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -646,7 +676,10 @@ impl Settings {
                 .disabled(match filter {
                     DeviceFilter::Tasks => self.task_editor.is_some(),
                     DeviceFilter::Workspaces => self.workspace_editor.is_some(),
-                    DeviceFilter::Agents => false,
+                    DeviceFilter::Agents => {
+                        self.agent_editor.is_some()
+                            || self.agent_operation.as_ref().is_some_and(|op| !op.finished)
+                    }
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -670,7 +703,12 @@ impl Settings {
                                         this.workspace_delete = None;
                                         this.workspace_error = None;
                                     }
-                                    DeviceFilter::Agents => this.agent_device = choice.clone(),
+                                    DeviceFilter::Agents => {
+                                        if this.agent_device != choice {
+                                            this.agent_device = choice.clone();
+                                            this.reset_agent_state();
+                                        }
+                                    }
                                 }
                                 cx.notify();
                             }).ok();

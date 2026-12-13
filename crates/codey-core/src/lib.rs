@@ -14,6 +14,7 @@ pub mod agent_cli;
 pub mod agl_bridge;
 pub mod bots;
 pub mod browser_host;
+pub mod cli_install;
 pub mod db;
 pub mod desktop_core;
 pub mod desktop_devices;

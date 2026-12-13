@@ -469,8 +469,24 @@ impl Engine {
     /// Another device asks to act on a thread or bot that runs here.
     /// What another device changed on thread `id`, which runs here.
     pub fn patch(&mut self, id: u64, params: &serde_json::Value, cx: &mut Cx<Self>) -> Result<(), String> {
-        let patch: live::Patch = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
         let mut s = self.sm();
+        let existing_patch = s.thread(id).map(live::Patch::of).ok_or_else(|| "thread is gone".to_string())?;
+        let patch: live::Patch = match serde_json::from_value::<live::Patch>(params.clone()) {
+            Ok(full) => full,
+            Err(_) => {
+                // Allow partial patches (e.g. CLI/MCP `configure_thread`) by
+                // merging only the keys supplied in `params`.
+                let mut merged = serde_json::to_value(&existing_patch).map_err(|e| e.to_string())?;
+                if let (Some(dst), Some(src)) = (merged.as_object_mut(), params.as_object()) {
+                    for key in ["title", "workspace", "agent", "model", "effort", "access", "settled"] {
+                        if let Some(val) = src.get(key) {
+                            dst.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                serde_json::from_value(merged).map_err(|e| e.to_string())?
+            }
+        };
         let workspace_here = patch
             .workspace
             .as_ref()

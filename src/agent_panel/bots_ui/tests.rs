@@ -26,14 +26,17 @@ fn bot_replies_preview_local_images_once_without_an_empty_bubble() {
     image::RgbImage::new(4, 3).save(&path).unwrap();
     let doc = workspace.join("outline.md");
     std::fs::write(&doc, "# Outline\n").unwrap();
+    let code = workspace.join("computer.rs");
+    std::fs::write(&code, "fn main() {}\n").unwrap();
     let doc_url = url::Url::from_file_path(&doc).unwrap();
+    let code_url = url::Url::from_file_path(&code).unwrap();
     let file_url = url::Url::from_file_path(&path).unwrap();
     let mut bubbles = vec![
         "   ".into(),
         "<!-- hidden -->".into(),
         "Here it is.".into(),
         "![Kitten](cute%20kitten.png)".into(),
-        format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+        format!("Saved as [cute kitten.png]({file_url}), [outline.md]({doc_url}), and [computer.rs]({code_url})."),
         format!("Line ref [outline.md:1]({doc_url}#L1)."),
         "![Missing preview](missing.png)".into(),
         "![](missing.png)".into(),
@@ -54,7 +57,7 @@ fn bot_replies_preview_local_images_once_without_an_empty_bubble() {
     assert_eq!(files, std::slice::from_ref(&doc));
     assert_eq!(bubbles, [
         "Here it is.".to_string(),
-        format!("Saved as [cute kitten.png]({file_url}) and [outline.md]({doc_url})."),
+        format!("Saved as [cute kitten.png]({file_url}), [outline.md]({doc_url}), and [computer.rs]({code_url})."),
         format!("Line ref [outline.md:1]({doc_url}#L1)."),
         "Missing preview".into(),
         "`![code](cute%20kitten.png)`".into(),

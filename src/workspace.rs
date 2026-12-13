@@ -720,6 +720,40 @@ impl Workspace {
                 self.close_settings(cx);
                 self.preview_or_open_file(machine, path, window, cx);
             }
+            AgentPanelEvent::OpenDirectory { machine, path } => {
+                let (default_machine, root) = match self.remote.clone() {
+                    Some((machine, dir)) => (Some(machine), dir),
+                    None => (None, self.shown_dir()),
+                };
+                let machine = machine.clone().or(default_machine);
+                let path = match (&root, path.is_relative()) {
+                    (Some(root), true) => root.join(path),
+                    _ => path.clone(),
+                };
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                self.close_settings(cx);
+                match self.mode {
+                    Mode::Agent => {
+                        self.surfaces.update(cx, |surfaces, cx| {
+                            surfaces.open_directory(machine, path, window, cx);
+                        });
+                    }
+                    Mode::Editor => {
+                        self.show_sidebar = true;
+                        self.file_tree.update(cx, |tree, cx| {
+                            if self.root.as_ref().is_some_and(|root| machine.is_none() && path.starts_with(root)) {
+                                tree.reveal_dir(&path, cx);
+                            } else {
+                                tree.set_title_project(None, cx);
+                                tree.set_location(machine, Some(path), cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                }
+            }
             AgentPanelEvent::OpenUrl { machine, url } => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
@@ -739,16 +773,22 @@ impl Workspace {
             AgentPanelEvent::OpenProjectInEditor { machine, project } => {
                 self.show_editor_window(machine.clone(), Some(project.clone()), true, window, cx);
             }
-            AgentPanelEvent::OpenAgentSettings => {
+            AgentPanelEvent::OpenAgentSettings(machine) => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
-                self.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                self.open_settings_view(window, cx);
             }
             AgentPanelEvent::OpenWorkspaceSettings => {
-                self.settings.update(cx, |settings, cx| settings.show_workspaces(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                let machine = self.agent_panel.read(cx).workspace_machine();
+                self.settings.update(cx, |settings, cx| {
+                    settings.reset_device_filters(machine, cx);
+                    settings.show_workspaces(cx);
+                });
+                self.open_settings_view(window, cx);
             }
             AgentPanelEvent::CloseOverview => {
                 self.set_overview_open(false, cx);
@@ -761,8 +801,10 @@ impl Workspace {
                     self.overview_access_picker = false;
                     cx.notify();
                 } else {
-                    self.settings.update(cx, |settings, cx| settings.show_agents(cx));
-                    self.open_settings(&OpenSettings, window, cx);
+                    let machine = self.agent_panel.read(cx).workspace_machine();
+                    self.settings
+                        .update(cx, |settings, cx| settings.show_agents_for(machine, cx));
+                    self.open_settings_view(window, cx);
                 }
             }
             AgentPanelEvent::OpenTask(id) => {
@@ -771,14 +813,16 @@ impl Workspace {
                     settings.show_tasks(cx);
                     settings.edit_task(&id, window, cx);
                 });
-                self.open_settings(&OpenSettings, window, cx);
+                self.open_settings_view(window, cx);
             }
-            AgentPanelEvent::RunInTerminal(command) => {
+            AgentPanelEvent::RunInTerminal { machine, command } => {
                 if self.overview_open {
                     self.set_overview_open(false, cx);
                 }
                 self.close_settings(cx);
-                self.surfaces.update(cx, |surfaces, cx| surfaces.run_in_terminal(command, window, cx));
+                self.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.run_in_terminal(machine.clone(), command.as_deref(), window, cx);
+                });
             }
             AgentPanelEvent::ShowAgentOperation(title, terminal) => {
                 self.close_settings(cx);

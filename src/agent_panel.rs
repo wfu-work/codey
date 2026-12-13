@@ -206,18 +206,19 @@ pub(crate) enum BotModelState {
 
 pub enum AgentPanelEvent {
     OpenFile { machine: Option<String>, path: PathBuf },
+    OpenDirectory { machine: Option<String>, path: PathBuf },
     OpenUrl { machine: Option<String>, url: String },
     OpenProjectInEditor { machine: Option<String>, project: PathBuf },
     SwitchProject(Option<PathBuf>),
     TurnFinished,
     /// A scheduled task was added, changed, removed, or ran.
     TasksChanged,
-    /// Run a command in the terminal on this device.
-    RunInTerminal(String),
+    /// Open a terminal on `machine` (`None` = this device), optionally running `command`.
+    RunInTerminal { machine: Option<String>, command: Option<String> },
     /// Move an existing agent operation into a terminal tab.
     ShowAgentOperation(SharedString, Entity<crate::surfaces::TerminalSurface>),
-    /// Open Settings → Agents, to install or turn on an agent.
-    OpenAgentSettings,
+    /// Open Settings → Agents for `machine` (`None` = this device).
+    OpenAgentSettings(Option<String>),
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.
@@ -1037,6 +1038,8 @@ impl AgentPanel {
             self.shown_project = ProjectSelection::All;
             self.machine = machine;
             self.remember_workspace();
+        } else if home.is_none() && self.machine != machine {
+            self.machine = machine;
         }
         self.active = Some(id);
         self.picked_bot = None;
@@ -1054,8 +1057,13 @@ impl AgentPanel {
         if remote {
             self.request_remote_thread(id, true);
         }
-        // A folder on another machine is not one to open here.
-        if !remote && project != self.project {
+        // A folder on another machine is not one to open here: clear any stale
+        // local project when moving onto a remote thread so tabs aren't filed under it.
+        if remote && self.project.is_some() {
+            cx.emit(AgentPanelEvent::SwitchProject(None));
+            self.project = None;
+            self.tab_set_mut().open(id);
+        } else if !remote && project != self.project {
             cx.emit(AgentPanelEvent::SwitchProject(project.clone()));
             self.project = project;
             // Another project's thread gets a tab there, beside its others.

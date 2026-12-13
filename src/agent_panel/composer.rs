@@ -447,22 +447,24 @@ impl AgentPanel {
                 .text_color(theme.muted_foreground)
                 .app_icon(IconName::Bot)
                 .app_label(t("Enable an agent first"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(AgentPanelEvent::OpenAgentSettings(this.agents_machine.clone()));
+                }))
                 .into_any_element(),
-            // Settings → Agents installs this device's agents.
-            (Some(Ok(_)), None) if self.agents_machine.is_none() => Button::new("install-agents")
+            // Settings → Agents installs or configures agents on the active device.
+            (Some(Ok(_)), None) => Button::new("install-agents")
                 .ghost()
                 .small()
                 .text_color(theme.muted_foreground)
                 .app_icon(IconName::Bot)
-                .app_label(t("Install a local agent first"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentPanelEvent::OpenAgentSettings)))
-                .into_any_element(),
-            (Some(Ok(_)), None) => div()
-                .px_2()
-                .text_size(TEXT)
-                .text_color(theme.muted_foreground)
-                .child(t("No agent installed"))
+                .app_label(if self.agents_machine.is_none() {
+                    t("Install a local agent first")
+                } else {
+                    t("No agent installed")
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(AgentPanelEvent::OpenAgentSettings(this.agents_machine.clone()));
+                }))
                 .into_any_element(),
             (Some(Ok(_)), Some(agent)) => {
                 // A new bot runs the provider's default. Only name that model

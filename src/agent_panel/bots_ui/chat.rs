@@ -560,7 +560,7 @@ impl AgentPanel {
                     for img in super::super::generated_tool_images(item) {
                         super::super::push_unique_file(&mut linked_images, img, remote);
                     }
-                    super::super::collect_written_file_from_item(item, workspace, remote, false, &mut file_cards);
+                    super::super::collect_written_file_from_item(item, workspace, remote, &mut file_cards);
                 }
                 let scope = super::super::TurnGenerationScope::from_slice(slice, None, None, true);
                 live_bubbles = turn_bubbles(slice);

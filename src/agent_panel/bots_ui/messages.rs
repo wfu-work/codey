@@ -175,7 +175,7 @@ impl AgentPanel {
                             for img in super::super::generated_tool_images(item) {
                                 super::super::push_unique_file(&mut imgs, img, remote);
                             }
-                            super::super::collect_written_file_from_item(item, workspace, remote, false, &mut files);
+                            super::super::collect_written_file_from_item(item, workspace, remote, &mut files);
                         }
                         ChatItem::TurnEnd { ms: turn_ms, .. } => ms = *turn_ms,
                         _ => {}

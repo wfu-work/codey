@@ -64,9 +64,11 @@ pub(super) async fn run_remote(
     device: String,
     resolve_cwd: impl Future<Output = anyhow::Result<Option<PathBuf>>>,
     bot: Option<String>,
+    command: Option<(String, bool)>,
     size: TermSize,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
+    remote_exit: Option<mpsc::UnboundedSender<Option<bool>>>,
     mut from_view: tokio::sync::mpsc::UnboundedReceiver<RemoteMsg>,
 ) {
     use crate::i18n::{t, tf};
@@ -90,7 +92,15 @@ pub(super) async fn run_remote(
         }
         text.replace('\n', "\r\n").replace("\r\r\n", "\r\n")
     };
+    let emit_exit = |success: Option<bool>| {
+        if let Some(tx) = &remote_exit {
+            let _ = tx.unbounded_send(success);
+        } else {
+            listener.send_event(TermEvent::Exit);
+        }
+    };
 
+    let one_shot_cmd = command.as_ref().filter(|(_, keep_open)| !*keep_open).map(|(c, _)| c.clone());
     let mut cols = size.columns as u16;
     let mut rows = size.lines as u16;
     let mut pending_input: Vec<Vec<u8>> = Vec::new();
@@ -111,10 +121,14 @@ pub(super) async fn run_remote(
                 return;
             }
             let (mut sink, stream) = ws.split();
-            let open = json!({ "open": { "cwd": cwd, "bot": bot, "cols": cols, "rows": rows } });
+            let mut open_obj = json!({ "cwd": cwd, "bot": bot, "cols": cols, "rows": rows });
+            if let Some(cmd) = &one_shot_cmd {
+                open_obj["command"] = json!(cmd);
+            }
+            let open = json!({ "open": open_obj });
             if let Err(err) = sink.send(Message::Text(open.to_string().into())).await {
                 print(&term, refused(format!("{err:#}")).as_bytes());
-                listener.send_event(TermEvent::Exit);
+                emit_exit(Some(false));
                 return;
             }
             (sink, stream)
@@ -126,18 +140,19 @@ pub(super) async fn run_remote(
                 Ok(Ok(_)) => unreachable!(),
             };
             print(&term, refused(err).as_bytes());
-            listener.send_event(TermEvent::Exit);
+            emit_exit(Some(false));
             return;
         }
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await {
+    let server_ran_command = match tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await {
         Ok(Some(Ok(Message::Text(reply)))) => {
             let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
             if let Some(err) = reply["error"].as_str() {
                 print(&term, refused(err.to_string()).as_bytes());
-                listener.send_event(TermEvent::Exit);
+                emit_exit(Some(false));
                 return;
             }
+            reply["command"].as_bool().unwrap_or(false)
         }
         other => {
             let err = match other {
@@ -146,10 +161,10 @@ pub(super) async fn run_remote(
                 _ => t("the connection closed").to_string(),
             };
             print(&term, refused(err).as_bytes());
-            listener.send_event(TermEvent::Exit);
+            emit_exit(Some(false));
             return;
         }
-    }
+    };
 
     let keepalive = REMOTE_KEEPALIVE;
     let (prev_cols, prev_rows) = (cols, rows);
@@ -160,13 +175,27 @@ pub(super) async fn run_remote(
     if (cols, rows) != (prev_cols, prev_rows) {
         let msg = json!({ "resize": { "cols": cols, "rows": rows } }).to_string();
         if !ws_send(&mut sink, Message::Text(msg.into()), keepalive.write_timeout).await {
-            listener.send_event(TermEvent::Exit);
+            emit_exit(Some(false));
             return;
+        }
+    }
+    if let Some((cmd, keep_open)) = command {
+        if keep_open {
+            let _ = ws_send(&mut sink, Message::Binary(format!("{cmd}\r").into_bytes().into()), keepalive.write_timeout).await;
+        } else if !server_ran_command {
+            // Older remote `pty_host` ignored `open.command` and opened a login shell:
+            // run the command in that shell and exit with its status.
+            let _ = ws_send(
+                &mut sink,
+                Message::Binary(format!("{cmd}; exit $?\r").into_bytes().into()),
+                keepalive.write_timeout,
+            )
+            .await;
         }
     }
     for bytes in pending_input.drain(..) {
         if !ws_send(&mut sink, Message::Binary(bytes.into()), keepalive.write_timeout).await {
-            listener.send_event(TermEvent::Exit);
+            emit_exit(Some(false));
             return;
         }
     }
@@ -179,6 +208,7 @@ pub(super) async fn run_remote(
     let mut last_seen_wall = std::time::SystemTime::now();
     let mut pending_probe_since: Option<Instant> = None;
 
+    let mut exit_success: Option<bool> = None;
     loop {
         tokio::select! {
             message = stream.next() => match message {
@@ -188,8 +218,13 @@ pub(super) async fn run_remote(
                     pending_probe_since = None;
                     print(&term, &bytes);
                 }
-                // `{"exit":true}`: the shell ended.
-                Some(Ok(Message::Text(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                // `{"exit":true,"success":...}`: the shell or command ended.
+                Some(Ok(Message::Text(text))) => {
+                    let msg: Value = serde_json::from_str(&text).unwrap_or_default();
+                    exit_success = msg["success"].as_bool();
+                    break;
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(Message::Ping(data))) => {
                     last_seen = Instant::now();
                     last_seen_wall = std::time::SystemTime::now();
@@ -258,7 +293,7 @@ pub(super) async fn run_remote(
             }
         }
     }
-    listener.send_event(TermEvent::Exit);
+    emit_exit(exit_success);
 }
 
 /// Attach to a persistent multiplexer session on `codey.pty`, replaying its

@@ -324,6 +324,7 @@ pub(super) fn prepare_reply_bubbles(
         if let Some(resolved) = crate::style::resolve_file_link(url, workspace, false)
             && !resolved.has_line_anchor
             && !super::super::is_image_path(&resolved.path)
+            && super::super::is_deliverable_extension(&resolved.path)
             && scope.produced_local_file(&resolved.path)
         {
             super::super::push_unique_file(files, resolved.path, false);

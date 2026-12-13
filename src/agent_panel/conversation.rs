@@ -496,7 +496,7 @@ impl AgentPanel {
         let mut gallery_images = Vec::new();
         for &ix in &turn.work {
             if let Some(item) = thread.items.get(ix) {
-                collect_written_file_from_item(item, workspace.as_deref(), remote, true, &mut deliverables);
+                collect_written_file_from_item(item, workspace.as_deref(), remote, &mut deliverables);
                 gallery_images.extend(generated_images(item));
             }
         }
@@ -735,7 +735,7 @@ impl AgentPanel {
                         if scope.matches_mtime(*mtime) {
                             if is_image_path(&path) {
                                 confirmed_images.push(path);
-                            } else {
+                            } else if is_deliverable_extension(&path) {
                                 push_unique_file(files_out, path, true);
                             }
                         }

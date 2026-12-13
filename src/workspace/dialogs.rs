@@ -4,14 +4,18 @@ use super::*;
 
 impl Workspace {
     pub(super) fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let machine = self.agent_panel.read(cx).workspace_machine();
+        self.settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
+        self.open_settings_view(window, cx);
+    }
+
+    pub(super) fn open_settings_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
         }
         if self.overview_open {
             self.set_overview_open(false, cx);
         }
-        let machine = self.agent_panel.read(cx).workspace_machine();
-        self.settings.update(cx, |settings, cx| settings.reset_device_filters(machine, cx));
         self.settings_open = true;
         cx.notify();
     }
@@ -248,7 +252,7 @@ impl Workspace {
             }
             Target::ChangeTheme => {
                 self.settings.update(cx, |settings, cx| settings.show_appearance(cx));
-                self.open_settings(&OpenSettings, window, cx);
+                self.open_settings_view(window, cx);
             }
             Target::Thread(id) => {
                 self.close_settings(cx);

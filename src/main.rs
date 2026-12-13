@@ -8,10 +8,11 @@
 pub use codey_i18n as i18n;
 pub use codey_common::{chat_tabs, command, ids, paths, power, script_connect, themes};
 pub use codey_core::{
-    agl_bridge, browser_host, db, desktop_devices, exec, git, live, peer, project_logo, pty_host,
-    remote, rt, serve, server_updater, service, services, ssh, sync, tasks, usage,
+    agl_bridge, browser_host, cli_install, db, desktop_devices, exec, git, live, peer,
+    project_logo, pty_host, remote, rt, serve, server_updater, service, services, ssh, sync,
+    tasks, usage,
 };
-pub use codey_cli::{mcp, peer_cli, task_cli, term_cli, thread_cli};
+pub use codey_cli::{cli_cmd, mcp, peer_cli, task_cli, term_cli, thread_cli};
 
 #[cfg(feature = "app")]
 mod agent_icons;
@@ -254,6 +255,10 @@ fn main() {
     if args.first().is_some_and(|a| peer_cli::is_command(a)) {
         std::process::exit(peer_cli::run(&args));
     }
+    // `codey cli [status|install|uninstall]`: register or inspect global CLI on PATH.
+    if args.first().is_some_and(|a| cli_cmd::is_command(a)) {
+        std::process::exit(cli_cmd::run(&args));
+    }
     // `codey mcp`: those commands as tools, for another agent.
     if args.first().map(String::as_str) == Some("mcp") {
         std::process::exit(mcp::run(&args[1..]));
@@ -445,6 +450,7 @@ fn run_app() {
                 workspace::open_main_window(None, Some(id), cx);
             }
             cx.activate(true);
+            std::thread::spawn(cli_install::sync_global_integrations);
             #[cfg(target_os = "macos")]
             macos_install::prompt_if_needed(cx);
         });

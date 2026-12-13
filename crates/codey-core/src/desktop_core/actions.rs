@@ -108,30 +108,34 @@ fn check_chat(s: &Shared, id: u64) -> Result<()> {
 
 /// If `action` targets a bot, group, or bot/group chat on another device,
 /// return that device's machine id so the action runs there via RPC.
-pub(super) fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Option<String> {
-    let mirrored = |m: &String| !crate::ssh::is_ssh(m) || crate::ssh::keeps_own(m);
+/// Returns `Err` when an action explicitly targets an SSH server that does not
+/// host its own Codey service, rather than silently mutating local state.
+pub(super) fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) -> Result<Option<String>> {
+    let check_remote = |machine: Option<String>| -> Result<Option<String>> {
+        let Some(m) = machine else { return Ok(None) };
+        if crate::ssh::is_ssh(&m) && !crate::ssh::keeps_own(&m) {
+            let name = crate::remote::name_of(&m);
+            bail!("{name} does not run a Codey service that hosts bots yet.");
+        }
+        Ok(Some(m))
+    };
     engine.update(|e, _| {
         let shared = e.shared();
         let s = shared.borrow();
-        match action {
+        let target = match action {
             Action::CreateBot { workspace, .. } => workspace
                 .as_ref()
                 .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
-                .and_then(|w| w.device.clone())
-                .filter(mirrored),
+                .and_then(|w| w.device.clone()),
             Action::EditBotProfile { id, .. } | Action::DeleteBot(id) | Action::BotChat(id) => {
-                s.store.bot(id).and_then(|b| b.device.clone()).filter(mirrored)
+                s.store.bot(id).and_then(|b| b.device.clone())
             }
-            Action::SaveGroup { group, workspace } => group
-                .device
-                .clone()
-                .or_else(|| {
-                    workspace
-                        .as_ref()
-                        .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
-                        .and_then(|w| w.device.clone())
-                })
-                .filter(mirrored),
+            Action::SaveGroup { group, workspace } => group.device.clone().or_else(|| {
+                workspace
+                    .as_ref()
+                    .and_then(|id| s.store.workspaces.iter().find(|w| &w.id == id))
+                    .and_then(|w| w.device.clone())
+            }),
             Action::SendToGroup(id, _) | Action::StopGroup(id) => {
                 if s.thread(*id).is_some_and(|t| t.group.is_some()) {
                     s.remote_owner(*id)
@@ -140,7 +144,8 @@ pub(super) fn remote_bot_machine(engine: &rt::Model<Engine>, action: &Action) ->
                 }
             }
             _ => None,
-        }
+        };
+        check_remote(target)
     })
 }
 
