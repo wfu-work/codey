@@ -653,14 +653,244 @@ impl AgentPanel {
                     "turn-file-card",
                     card_key,
                     &deliverables,
-                    machine,
+                    machine.clone(),
                     workspace.as_deref(),
                     cx.entity().downgrade(),
                     &theme,
                 )),
             );
         }
+        let automation_cards = extract_automation_setup_cards(&thread.items, &turn.work);
+        for (card_ix, card) in automation_cards.iter().enumerate() {
+            row = row.child(self.render_automation_setup_card(
+                thread.id,
+                card_key,
+                card_ix,
+                card,
+                machine.clone(),
+                can_resume,
+                cx,
+            ));
+        }
         row
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_automation_setup_card(
+        &self,
+        thread_id: u64,
+        turn_key: usize,
+        card_ix: usize,
+        card: &AutomationSetupCard,
+        machine: Option<String>,
+        can_resume: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let key = turn_key * 16 + card_ix;
+        let machine_for_settings = machine.clone();
+        let (icon, title, body, actions): (IconName, String, String, AnyElement) = match card {
+            AutomationSetupCard::MacOsPermissions {
+                missing_accessibility,
+                missing_screen_recording,
+            } => {
+                let mut missing = Vec::new();
+                if *missing_accessibility {
+                    missing.push(t("Accessibility").to_string());
+                }
+                if *missing_screen_recording {
+                    missing.push(t("Screen Recording").to_string());
+                }
+                let body = tf(
+                    "Grant {permissions} in Settings → Automation so Codey can inspect and control desktop apps.",
+                    &[("permissions", missing.join(" / "))],
+                );
+                let btns = div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-auto-settings", key))
+                            .primary()
+                            .app_label(t("Open Automation Settings"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_for_settings.clone(),
+                                ));
+                            })),
+                    )
+                    .when(can_resume, |row| {
+                        row.child(
+                            Button::new(("chat-auto-perm-continue", key))
+                                .outline()
+                                .app_label(t("Continue"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_thread_after_card(
+                                        thread_id,
+                                        t("I've granted the required permissions. Please continue.").to_string(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    });
+                (
+                    IconName::Monitor,
+                    t("macOS Permissions Required").to_string(),
+                    body,
+                    btns.into_any_element(),
+                )
+            }
+            AutomationSetupCard::ComputerUseDisabled => {
+                let btns = div()
+                    .pt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-auto-cu-settings", key))
+                            .primary()
+                            .app_label(t("Open Automation Settings"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                                    machine_for_settings.clone(),
+                                ));
+                            })),
+                    )
+                    .when(can_resume, |row| {
+                        row.child(
+                            Button::new(("chat-auto-cu-continue", key))
+                                .outline()
+                                .app_label(t("Continue"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_thread_after_card(
+                                        thread_id,
+                                        t("I've enabled Computer Use. Please continue.").to_string(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    });
+                (
+                    IconName::Monitor,
+                    t("Computer Use is Off").to_string(),
+                    t("Turn on Computer Use and grant macOS permissions in Settings → Automation so agents can operate apps on this Mac.")
+                        .to_string(),
+                    btns.into_any_element(),
+                )
+            }
+            AutomationSetupCard::BrowserSetupRequired { extension_connected } => {
+                let machine_enable = machine.clone();
+                let mut btns = div().pt_1().flex().flex_wrap().items_center().gap_2();
+                if *extension_connected {
+                    btns = btns.child(
+                        Button::new(("chat-auto-enable-browser", key))
+                            .primary()
+                            .app_label(t("Enable Browser Use"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let dev = machine_enable.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = crate::agl_bridge::runtime()
+                                        .spawn_blocking(move || {
+                                            codey_core::device_cli::call(
+                                                dev.as_deref(),
+                                                "automation.config",
+                                                serde_json::json!({ "browser_use_enabled": true }),
+                                            )
+                                        })
+                                        .await;
+                                    if matches!(res, Ok(Ok(_))) && can_resume {
+                                        this.update(cx, |this, cx| {
+                                            this.resume_thread_after_card(
+                                                thread_id,
+                                                t("I've enabled Browser Use. Please continue.").to_string(),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }
+                                })
+                                .detach();
+                            })),
+                    );
+                }
+                let settings_btn = Button::new(("chat-auto-browser-settings", key))
+                    .app_label(t("Open Automation Settings"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AgentPanelEvent::OpenAutomationSettings(
+                            machine_for_settings.clone(),
+                        ));
+                    }));
+                btns = btns.child(if *extension_connected {
+                    settings_btn.outline()
+                } else {
+                    settings_btn.primary()
+                });
+                if !*extension_connected && can_resume {
+                    btns = btns.child(
+                        Button::new(("chat-auto-browser-continue", key))
+                            .outline()
+                            .app_label(t("Continue"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resume_thread_after_card(
+                                    thread_id,
+                                    t("I've configured Browser Use. Please continue.").to_string(),
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                let (title, body) = if *extension_connected {
+                    (
+                        t("Browser Use is Off").to_string(),
+                        t("The Codey Browser Extension is connected. Turn on Browser Use in Settings → Automation to let agents operate Chrome.")
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        t("Browser Setup Required").to_string(),
+                        t("Install and connect the Codey Browser Extension (or enable Headless Browser) in Settings → Automation.")
+                            .to_string(),
+                    )
+                };
+                (IconName::Globe, title, body, btns.into_any_element())
+            }
+        };
+        div()
+            .id(("automation-setup-card", key))
+            .mt(layout::SPACE_3)
+            .p_3()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(icon).size(ICON).text_color(theme.primary))
+                    .child(
+                        div()
+                            .text_size(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(TEXT)
+                    .text_color(theme.muted_foreground)
+                    .child(body),
+            )
+            .child(actions)
+            .into_any_element()
     }
 
     pub(super) fn cached_remote_bot_workspace(&self, machine: &str, bot: &str) -> Option<PathBuf> {

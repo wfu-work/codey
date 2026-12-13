@@ -42,6 +42,8 @@ mod script_pane;
 mod workspaces_pane;
 #[path = "settings_im_channels.rs"]
 mod im_channels_pane;
+#[path = "settings_automation.rs"]
+mod automation_pane;
 
 const NAV_WIDTH: f32 = 240.;
 const CONTENT_MAX_WIDTH: Pixels = px(840.);
@@ -67,6 +69,7 @@ enum Section {
     Appearance,
     Agents,
     Tasks,
+    Automation,
     ImChannels,
     Devices,
     Workspaces,
@@ -104,6 +107,7 @@ enum DeviceFilter {
     Agents,
     Tasks,
     Workspaces,
+    Automation,
     ImChannels,
 }
 
@@ -113,7 +117,14 @@ impl Section {
         (None, &[Section::General, Section::Appearance, Section::Shortcuts, Section::About]),
         (
             Some("Multi-device sync"),
-            &[Section::Devices, Section::Workspaces, Section::Agents, Section::Tasks, Section::ImChannels],
+            &[
+                Section::Devices,
+                Section::Workspaces,
+                Section::Agents,
+                Section::Tasks,
+                Section::Automation,
+                Section::ImChannels,
+            ],
         ),
     ];
 
@@ -123,6 +134,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Agents => "Agents",
             Section::Tasks => "Scheduled tasks",
+            Section::Automation => "Automation",
             Section::ImChannels => "IM Channels",
             Section::Devices => "Devices",
             Section::Workspaces => "Workspaces",
@@ -137,6 +149,7 @@ impl Section {
             Section::Appearance => IconName::Palette,
             Section::Agents => IconName::Bot,
             Section::Tasks => IconName::CalendarClock,
+            Section::Automation => IconName::Globe,
             Section::ImChannels => IconName::Send,
             Section::Devices => IconName::Monitor,
             Section::Workspaces => IconName::Layers,
@@ -310,6 +323,9 @@ pub struct Settings {
     /// The device whose IM Channels show; None is this one.
     im_channel_device: Option<String>,
     imc: im_channels_pane::ImChannelsState,
+    /// The device whose Automation settings show; None is this one.
+    automation_device: Option<String>,
+    automation: automation_pane::AutomationState,
     /// The tab Settings → Devices shows.
     device_tab: DeviceTab,
     /// The workspace being made or changed.
@@ -410,6 +426,8 @@ impl Settings {
             workspace_device: None,
             im_channel_device: None,
             imc: im_channels_pane::ImChannelsState::default(),
+            automation_device: None,
+            automation: automation_pane::AutomationState::default(),
             device_tab: DeviceTab::Account,
             workspace_editor: None,
             workspace_delete: None,
@@ -593,6 +611,14 @@ impl Settings {
         self.select_section(Section::Workspaces, cx);
     }
 
+    pub(crate) fn show_automation_for(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if self.automation_device != machine {
+            self.automation_device = machine;
+            self.automation.reset_for_device();
+        }
+        self.select_section(Section::Automation, cx);
+    }
+
     fn reset_agent_state(&mut self) {
         self.agent_editor = None;
         self.agent_tests.clear();
@@ -604,8 +630,11 @@ impl Settings {
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.stop_recording(cx);
-        if matches!(section, Section::Devices | Section::General | Section::ImChannels) {
+        if matches!(section, Section::Devices | Section::General | Section::Automation | Section::ImChannels) {
             self.watch_devices(cx);
+        }
+        if section == Section::Automation {
+            self.load_automation(cx);
         }
         if section == Section::ImChannels {
             self.load_imc_overview(cx);
@@ -628,8 +657,12 @@ impl Settings {
             self.task_device = machine.clone();
         }
         if self.im_channel_device != machine {
-            self.im_channel_device = machine;
+            self.im_channel_device = machine.clone();
             self.imc.reset_for_device();
+        }
+        if self.automation_device != machine {
+            self.automation_device = machine;
+            self.automation.reset_for_device();
         }
         cx.notify();
     }
@@ -639,6 +672,7 @@ impl Settings {
             DeviceFilter::Agents => self.agent_device.clone(),
             DeviceFilter::Tasks => self.task_device.clone(),
             DeviceFilter::Workspaces => self.workspace_device.clone(),
+            DeviceFilter::Automation => self.automation_device.clone(),
             DeviceFilter::ImChannels => self.im_channel_device.clone(),
         };
         // This device goes by its name, tagged as this one in the menu.
@@ -669,7 +703,7 @@ impl Settings {
                         }
                     }
                 }
-                DeviceFilter::Agents | DeviceFilter::ImChannels => {}
+                DeviceFilter::Agents | DeviceFilter::Automation | DeviceFilter::ImChannels => {}
             }
             if let Some(id) = &selected
                 && !devices.iter().any(|(device, _)| device == id)
@@ -690,6 +724,7 @@ impl Settings {
                     DeviceFilter::Agents => "agent-device-filter",
                     DeviceFilter::Tasks => "task-device-filter",
                     DeviceFilter::Workspaces => "workspace-device-filter",
+                    DeviceFilter::Automation => "automation-device-filter",
                     DeviceFilter::ImChannels => "im-channel-device-filter",
                 })
                 .outline().app_icon(IconName::Monitor).app_label(label).dropdown_caret(true)
@@ -700,7 +735,7 @@ impl Settings {
                         self.agent_editor.is_some()
                             || self.agent_operation.as_ref().is_some_and(|op| !op.finished)
                     }
-                    DeviceFilter::ImChannels => false,
+                    DeviceFilter::Automation | DeviceFilter::ImChannels => false,
                 })
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, (choice, name)| {
@@ -728,6 +763,13 @@ impl Settings {
                                         if this.agent_device != choice {
                                             this.agent_device = choice.clone();
                                             this.reset_agent_state();
+                                        }
+                                    }
+                                    DeviceFilter::Automation => {
+                                        if this.automation_device != choice {
+                                            this.automation_device = choice.clone();
+                                            this.automation.reset_for_device();
+                                            this.load_automation(cx);
                                         }
                                     }
                                     DeviceFilter::ImChannels => {
@@ -830,6 +872,7 @@ impl Render for Settings {
             Section::Appearance => self.render_appearance(window, cx),
             Section::Agents => self.render_agents(window, cx),
             Section::Tasks => self.render_tasks(window, cx),
+            Section::Automation => self.render_automation(window, cx),
             Section::ImChannels => self.render_im_channels(window, cx),
             Section::Devices => self.render_devices(window, cx),
             Section::Workspaces => self.render_workspaces(window, cx),

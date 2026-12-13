@@ -797,6 +797,15 @@ impl Workspace {
                     .update(cx, |settings, cx| settings.show_agents_for(machine, cx));
                 self.open_settings_view(window, cx);
             }
+            AgentPanelEvent::OpenAutomationSettings(machine) => {
+                if self.overview_open {
+                    self.set_overview_open(false, cx);
+                }
+                let machine = machine.clone();
+                self.settings
+                    .update(cx, |settings, cx| settings.show_automation_for(machine, cx));
+                self.open_settings_view(window, cx);
+            }
             AgentPanelEvent::OpenWorkspaceSettings => {
                 let machine = self.agent_panel.read(cx).workspace_machine();
                 self.settings.update(cx, |settings, cx| {

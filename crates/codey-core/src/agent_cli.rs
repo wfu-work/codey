@@ -22,7 +22,25 @@ pub fn session_extra_args(
     }
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
     let home = std::env::var_os("CODEY_HOME").map(|v| v.to_string_lossy().into_owned());
-    Some(build_session_extra_args(protocol, &exe, home.as_deref(), thread_id, access, from_agent))
+    let policy = crate::automation::policy();
+    // Codex already loads its native bundled browser & computer-use plugins, so
+    // auto-inject Codey's browser/computer MCP tools into Claude sessions while
+    // keeping the CLI available to all agents.
+    let with_browser = protocol == agl::agents::Protocol::Claude
+        && (policy.browser_use_enabled || policy.headless_browser_enabled);
+    let with_computer = protocol == agl::agents::Protocol::Claude
+        && crate::computer_use::supported()
+        && policy.computer_use_enabled;
+    Some(build_session_extra_args_with_automation(
+        protocol,
+        &exe,
+        home.as_deref(),
+        thread_id,
+        access,
+        from_agent,
+        with_browser,
+        with_computer,
+    ))
 }
 
 pub fn build_session_extra_args(
@@ -33,6 +51,29 @@ pub fn build_session_extra_args(
     access: &str,
     from_agent: Option<&str>,
 ) -> Vec<String> {
+    build_session_extra_args_with_automation(
+        protocol,
+        exe,
+        codey_home,
+        thread_id,
+        access,
+        from_agent,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_extra_args_with_automation(
+    protocol: agl::agents::Protocol,
+    exe: &str,
+    codey_home: Option<&str>,
+    thread_id: u64,
+    access: &str,
+    from_agent: Option<&str>,
+    with_browser: bool,
+    with_computer: bool,
+) -> Vec<String> {
     let mut mcp_args = vec![
         "mcp".to_string(),
         "--tasks-only".to_string(),
@@ -40,6 +81,12 @@ pub fn build_session_extra_args(
         "--thread".to_string(),
         thread_id.to_string(),
     ];
+    if with_browser {
+        mcp_args.push("--with-browser".to_string());
+    }
+    if with_computer {
+        mcp_args.push("--with-computer".to_string());
+    }
     if let Some(from) = from_agent.filter(|s| !s.trim().is_empty()) {
         mcp_args.push("--from".to_string());
         mcp_args.push(from.to_string());
@@ -165,6 +212,92 @@ pub fn ui_cards_briefing() -> String {
      - Custom GUI / HTML sandbox (call window.codey.submit(payload) to reply to chat): {\"type\":\"widget\",\"title\":\"...\",\"description\":\"...\",\"html\":\"<div>...</div>\"}\n\
      </codey-ui>\n\n"
         .to_string()
+}
+
+/// Unified Browser Use & Computer Use briefing injected into local agent
+/// sessions when at least one automation capability is enabled.
+pub fn automation_briefing(thread_id: u64, is_claude: bool, is_codex: bool) -> Option<String> {
+    let policy = crate::automation::policy();
+    let browser_on = policy.browser_use_enabled || policy.headless_browser_enabled;
+    let computer_on = crate::computer_use::supported() && policy.computer_use_enabled;
+    if !browser_on && !computer_on {
+        return None;
+    }
+    let exe = std::env::current_exe()
+        .map(|p| shell_quote_task(&p.to_string_lossy()))
+        .unwrap_or_else(|_| "codey".to_string());
+    let env_prefix = std::env::var_os("CODEY_HOME")
+        .map(|h| format!("CODEY_HOME={} ", shell_quote_task(&h.to_string_lossy())))
+        .unwrap_or_default();
+    let cmd = format!("{env_prefix}{exe}");
+
+    if is_codex {
+        let mut caps = Vec::new();
+        if browser_on {
+            caps.push(format!("`{cmd} browser ...`"));
+        }
+        if computer_on {
+            caps.push(format!("`{cmd} computer ...`"));
+        }
+        return Some(format!(
+            "<codey-automation>\n\
+             Prefer your native browser/computer-use tools first. If unavailable or targeting a remote `--device`, Codey's built-in automation CLI is also enabled: {}.\n\
+             </codey-automation>\n\n",
+            caps.join(" and ")
+        ));
+    }
+
+    if is_claude {
+        let mut lines = vec![
+            "<codey-automation>".to_string(),
+            "Codey built-in automation MCP tools are enabled and ready (no need to call `status`/`permissions` first):".to_string(),
+        ];
+        if browser_on {
+            let mode_desc = match (policy.browser_use_enabled, policy.headless_browser_enabled) {
+                (true, true) => "Chrome extension (`user`) with headless Chromium fallback",
+                (true, false) => "user Chrome extension (`user`)",
+                (false, true) => "headless Chromium (`headless`)",
+                (false, false) => "",
+            };
+            lines.push(format!(
+                "- Browser (`codey_browser`, {mode_desc}): call `open`, `read`, `snapshot`, `click`, `type`, `key`, `scroll`, `wait`, or batch multiple actions in ONE call with `action: \"steps\"` and `steps: [...]`. `tab_id` defaults to the active/latest tab."
+            ));
+        }
+        if computer_on {
+            lines.push(
+                "- macOS Computer Use (`codey_computer`): call `open`/`state`/`apps` then `click`/`type`/`key`/`scroll`, or batch multiple actions in ONE call with `action: \"steps\"` and `steps: [...]`. Target app windows are brought to the foreground automatically."
+                    .to_string(),
+            );
+        }
+        lines.push("</codey-automation>\n\n".to_string());
+        return Some(lines.join("\n"));
+    }
+
+    let mut lines = vec![
+        "<codey-automation>".to_string(),
+        "Codey built-in automation is ENABLED and ready on this device. Go straight to the action — do NOT waste turns running `--help`, `browser status`, or `computer permissions` first.".to_string(),
+        "IMPORTANT (sandboxed shells): `codey` talks to the local Codey daemon over loopback TCP and reads `$CODEY_HOME`. If your shell tool runs commands in a sandbox by default, run `codey` with sandbox bypass directly on the first attempt instead of failing and retrying. Omit `--json` for compact UI trees, and prefer `steps` to batch multiple actions in ONE command.".to_string(),
+    ];
+    if browser_on {
+        let mode_desc = match (policy.browser_use_enabled, policy.headless_browser_enabled) {
+            (true, true) => "user Chrome extension when connected, else headless Chromium",
+            (true, false) => "user Chrome extension (logged-in Chrome tabs)",
+            (false, true) => "headless Chromium",
+            (false, false) => "",
+        };
+        lines.push(format!("Browser Use ({mode_desc}; `--tab` defaults to the active/latest tab):"));
+        lines.push(format!("- Open / read / snapshot: {cmd} browser open <url> --session thread:{thread_id} | {cmd} browser read --session thread:{thread_id} | {cmd} browser snapshot [--screenshot] --session thread:{thread_id}"));
+        lines.push(format!("- Interact: {cmd} browser click --element <n> --session thread:{thread_id} | {cmd} browser type --element <n> --text \"<text>\" [--submit] --session thread:{thread_id} | {cmd} browser key --key <key> --session thread:{thread_id} | {cmd} browser scroll --direction down --amount 600 --session thread:{thread_id}"));
+        lines.push(format!("- Batch (preferred): {cmd} browser steps --session thread:{thread_id} --steps '[{{\"action\":\"open\",\"url\":\"https://...\"}},{{\"action\":\"wait\",\"ms\":1500}},{{\"action\":\"read\"}}]'"));
+    }
+    if computer_on {
+        lines.push("macOS Computer Use (interactive commands automatically bring the target app window to the foreground):".to_string());
+        lines.push(format!("- Open / inspect: {cmd} computer open --app \"<AppName>\" --session thread:{thread_id} | {cmd} computer state --app \"<AppName>\" [--no-screenshot] --session thread:{thread_id} | {cmd} computer apps --session thread:{thread_id}"));
+        lines.push(format!("- Interact: {cmd} computer click --app \"<AppName>\" (--element <n> | --x <px> --y <px>) [--double] --session thread:{thread_id} | {cmd} computer type --app \"<AppName>\" --text \"<text>\" [--element <n>] [--clear] [--submit] --session thread:{thread_id} | {cmd} computer key --app \"<AppName>\" --key \"<combo>\" --session thread:{thread_id}"));
+        lines.push(format!("- Batch (preferred; supports click/type/key/scroll/wait): {cmd} computer steps --app \"<AppName>\" --session thread:{thread_id} --steps '[{{\"action\":\"click\",\"x\":380,\"y\":49}},{{\"action\":\"type\",\"text\":\"...\",\"submit\":true}},{{\"action\":\"wait\",\"ms\":1200}}]'"));
+    }
+    lines.push("</codey-automation>\n\n".to_string());
+    Some(lines.join("\n"))
 }
 
 fn shell_quote_task(s: &str) -> String {

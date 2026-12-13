@@ -113,6 +113,11 @@ pub fn images() -> PathBuf {
     home().join("images")
 }
 
+/// Directory for temporary CLI browser / computer-use screenshots.
+pub fn shots_dir() -> PathBuf {
+    home().join("tmp").join("shots")
+}
+
 /// The working folder of a thread that has no project.
 pub fn thread_dir(id: u64) -> PathBuf {
     home().join("threads").join(id.to_string())

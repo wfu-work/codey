@@ -37,6 +37,7 @@ use gpui_kit::*;
 
 use std::{cell::{Ref, RefCell, RefMut}, rc::Rc};
 
+use codey_core::turn_cards::{AutomationSetupCard, extract_automation_setup_cards};
 use codey_core::ui_cards::{MessageSegment, has_ui_cards, split_message_ui_segments};
 use crate::hub::{Hub, HubEvent, PromptState, Shared};
 
@@ -222,6 +223,8 @@ pub enum AgentPanelEvent {
     ShowAgentOperation(SharedString, Entity<crate::surfaces::TerminalSurface>),
     /// Open Settings → Agents for `machine` (`None` = this device).
     OpenAgentSettings(Option<String>),
+    /// Open Settings → Automation for `machine` (`None` = this device).
+    OpenAutomationSettings(Option<String>),
     /// Open Settings → Workspaces.
     OpenWorkspaceSettings,
     /// Open Settings → Scheduled tasks on the task with this id.

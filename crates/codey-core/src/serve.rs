@@ -182,6 +182,7 @@ pub fn run() -> i32 {
         }
     };
     let _pid_guard = PidGuard::create();
+    crate::browser_bridge::start();
     i18n::apply(i18n::preference_from_setting(
         db::Db::open(&paths::database()).ok().and_then(|db| db.setting::<Option<String>>("language")).flatten(),
     ));

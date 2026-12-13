@@ -12,9 +12,13 @@ pub use codey_common::macos_volume;
 
 pub mod agent_cli;
 pub mod agl_bridge;
+pub mod automation;
 pub mod bots;
+pub mod browser_bridge;
 pub mod browser_host;
+pub mod browser_use;
 pub mod cli_install;
+pub mod computer_use;
 pub mod db;
 pub mod desktop_core;
 pub mod desktop_devices;

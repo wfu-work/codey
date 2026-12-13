@@ -1,0 +1,19 @@
+{
+  "extName": { "message": "Codey" },
+  "extDescription": { "message": "Lets your Codey agents work in your own browser, on the sites you allow." },
+  "statusConnected": { "message": "Connected to Codey" },
+  "statusConnecting": { "message": "Connecting to Codey…" },
+  "statusNotInstalled": { "message": "The Codey desktop app was not found. Install or open it, then retry." },
+  "statusDisconnected": { "message": "Not connected. Open the Codey desktop app, then retry." },
+  "statusIncompatible": { "message": "This extension and your Codey desktop app do not match. Update both." },
+  "activityIdle": { "message": "Nothing is running." },
+  "activityWorking": { "message": "An agent is working: $TOOL$", "placeholders": { "tool": { "content": "$1" } } },
+  "buttonStop": { "message": "Stop" },
+  "buttonAdopt": { "message": "Give this tab to Codey" },
+  "buttonRetry": { "message": "Retry" },
+  "groupHint": { "message": "Agents only see and use tabs in the Codey tab group, and only on sites you allow in that conversation." },
+  "debugNoteTitle": { "message": "About the bar at the top of Chrome" },
+  "debugNoteBody": { "message": "While an agent works in a tab, Chrome shows “Codey started debugging this browser”. That is how it clicks and types for you. Press Cancel on that bar, or Stop here, to stop it." },
+  "debugNoteDismiss": { "message": "Got it" },
+  "stopped": { "message": "Stopped. The agent waits for your next message." }
+}

@@ -45,6 +45,8 @@ every command takes --device <name>: run it on that device instead of this one
   codey pair <authorization code>                connect this machine to a device
   codey link <relay url> <pairing code>          link this machine (or --server <url> --code <code>)
   codey devices | send | fetch                   the other devices, and files to and from them
+  codey browser [status|tabs|open|snapshot|click|type|screenshot|eval|steps|close|allow-site|install-host]
+  codey computer [permissions|apps|state|open|click|type|key|scroll|drag|steps|enable|disable|allow-app]
   codey cli [status|install|uninstall]           register or inspect global `codey` on PATH
   codey mcp                                      these commands as MCP tools, on stdio";
 

@@ -8,11 +8,11 @@
 pub use codey_i18n as i18n;
 pub use codey_common::{chat_tabs, command, ids, paths, power, script_connect, themes};
 pub use codey_core::{
-    agl_bridge, browser_host, cli_install, db, desktop_devices, exec, git, imc, live, peer,
-    project_logo, pty_host, remote, rt, serve, server_updater, service, services, ssh, sync,
-    tasks, ui_cards, usage,
+    agl_bridge, automation, browser_bridge, browser_host, browser_use, cli_install, computer_use,
+    db, desktop_devices, exec, git, imc, live, peer, project_logo, pty_host, remote, rt, serve,
+    server_updater, service, services, ssh, sync, tasks, ui_cards, usage,
 };
-pub use codey_cli::{cli_cmd, mcp, peer_cli, task_cli, term_cli, thread_cli};
+pub use codey_cli::{browser_cli, cli_cmd, computer_cli, mcp, peer_cli, task_cli, term_cli, thread_cli};
 
 #[cfg(feature = "app")]
 mod agent_icons;
@@ -217,6 +217,9 @@ fn main() {
     if let Some(code) = agl_bridge::helper_from_args() {
         std::process::exit(code);
     }
+    if std::env::args().nth(1).as_deref() == Some(browser_bridge::NATIVE_HOST_ARG) {
+        std::process::exit(browser_bridge::run_native_host());
+    }
     // Started from a terminal (`make dev`), leave it: an interactive login
     // shell agl runs to read PATH would otherwise take the terminal's
     // foreground and keep it, so Ctrl-C stops reaching the terminal. Done
@@ -260,6 +263,14 @@ fn main() {
     // `codey cli [status|install|uninstall]`: register or inspect global CLI on PATH.
     if args.first().is_some_and(|a| cli_cmd::is_command(a)) {
         std::process::exit(cli_cmd::run(&args));
+    }
+    // `codey browser …`: Chrome extension + headless Chromium browser automation.
+    if args.first().is_some_and(|a| browser_cli::is_command(a)) {
+        std::process::exit(browser_cli::run(&args));
+    }
+    // `codey computer …`: macOS Computer Use CLI.
+    if args.first().is_some_and(|a| computer_cli::is_command(a)) {
+        std::process::exit(computer_cli::run(&args));
     }
     // `codey mcp`: those commands as tools, for another agent.
     if args.first().map(String::as_str) == Some("mcp") {

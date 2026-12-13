@@ -337,11 +337,14 @@ impl Engine {
             // The command reaches Codey on a device, which a server has not.
             let names: Vec<String> = s.hosts().iter().filter(|h| !h.ssh).map(|h| h.name.clone()).collect();
             let devices = crate::device_cli::briefing(id, &names).unwrap_or_default();
-            let has_mcp = s
+            let protocol = s
                 .thread(id)
-                .and_then(|t| agl_bridge::agent_protocol(&t.agent))
-                .is_some_and(crate::agent_cli::supports_auto_inject);
+                .and_then(|t| agl_bridge::agent_protocol(&t.agent));
+            let has_mcp = protocol.is_some_and(crate::agent_cli::supports_auto_inject);
+            let is_claude = protocol == Some(agl::agents::Protocol::Claude);
+            let is_codex = protocol == Some(agl::agents::Protocol::Codex);
             let tasks = crate::agent_cli::tasks_briefing(id, has_mcp).unwrap_or_default();
+            let automation = crate::agent_cli::automation_briefing(id, is_claude, is_codex).unwrap_or_default();
             let from_name = s
                 .thread(id)
                 .and_then(|t| {
@@ -367,7 +370,7 @@ impl Engine {
             } else {
                 String::new()
             };
-            devices + &tasks + &peers + &ui_cards
+            devices + &tasks + &peers + &automation + &ui_cards
         } else {
             String::new()
         };

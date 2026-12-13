@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::{
-    task_cli,
+    browser_cli, computer_cli, task_cli,
     thread_cli::{self, Start},
 };
 
@@ -24,6 +24,8 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 struct Options {
     tasks_only: bool,
     with_peers: bool,
+    with_browser: bool,
+    with_computer: bool,
     thread: Option<u64>,
     access: Option<String>,
     from_agent: Option<String>,
@@ -31,10 +33,31 @@ struct Options {
     call_chain: Vec<String>,
 }
 
+struct ToolOutput {
+    text: String,
+    images: Vec<(String, String)>,
+}
+
+impl ToolOutput {
+    fn text(text: String) -> Self {
+        Self { text, images: Vec::new() }
+    }
+
+    fn into_content(self) -> Vec<Value> {
+        let mut blocks = vec![json!({ "type": "text", "text": self.text })];
+        for (mime, data) in self.images {
+            blocks.push(json!({ "type": "image", "mimeType": mime, "data": data }));
+        }
+        blocks
+    }
+}
+
 fn parse_options(args: &[String]) -> Options {
     let mut opts = Options {
         tasks_only: false,
         with_peers: false,
+        with_browser: false,
+        with_computer: false,
         thread: std::env::var("CODEY_THREAD").ok().and_then(|v| v.parse().ok()),
         access: std::env::var("CODEY_ACCESS").ok().filter(|v| !v.trim().is_empty()),
         from_agent: std::env::var("AGC_FROM_AGENT").ok().filter(|v| !v.trim().is_empty()),
@@ -50,6 +73,10 @@ fn parse_options(args: &[String]) -> Options {
             opts.tasks_only = true;
         } else if arg == "--with-peers" {
             opts.with_peers = true;
+        } else if arg == "--with-browser" {
+            opts.with_browser = true;
+        } else if arg == "--with-computer" {
+            opts.with_computer = true;
         } else if arg == "--thread" {
             if let Some(v) = it.next().and_then(|v| v.parse().ok()) {
                 opts.thread = Some(v);
@@ -159,7 +186,7 @@ fn answer(method: &str, params: &Value, opts: &Options) -> Result<Value> {
             let args = &params["arguments"];
             // A tool that fails says so in its result, for the agent to read.
             Ok(match call_tool(name, args, opts) {
-                Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+                Ok(out) => json!({ "content": out.into_content() }),
                 Err(err) => json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true }),
             })
         }
@@ -397,11 +424,101 @@ fn peer_tools() -> Vec<Value> {
     ]
 }
 
+fn browser_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target device name; leave out for this machine." });
+    vec![json!({
+        "name": "codey_browser",
+        "description": "Control a browser on this machine or a remote Codey device (uses the user's real Chrome via Codey Browser Extension when connected, or falls back to headless Chromium CDP). Returns numbered element snapshots [n] and inline screenshots.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "tabs", "open", "navigate", "snapshot", "read", "click", "type", "key", "scroll", "select", "wait", "screenshot", "eval", "steps", "close", "stop", "install_host", "allow_site", "revoke_site"],
+                    "description": "Browser operation to perform."
+                },
+                "device": device,
+                "mode": { "type": "string", "enum": ["auto", "user", "headless"], "description": "Default 'auto' (user extension if connected, else headless Chromium)." },
+                "tab_id": { "type": "integer", "description": "Target tab id from tabs/open." },
+                "url": { "type": "string", "description": "URL for open/navigate, or origin for allow_site/revoke_site." },
+                "element": { "type": "integer", "description": "Numbered element [n] from snapshot for click/type/select." },
+                "x": { "type": "number", "description": "Pixel X coordinate for click." },
+                "y": { "type": "number", "description": "Pixel Y coordinate for click." },
+                "text": { "type": "string", "description": "Text to type, or text to wait for." },
+                "key": { "type": "string", "description": "Key name for key action (e.g. 'Enter', 'Escape', 'Tab')." },
+                "value": { "type": "string", "description": "Option value/label for select." },
+                "direction": { "type": "string", "enum": ["up", "down"], "description": "Scroll direction." },
+                "amount": { "type": "number", "description": "Scroll pixels." },
+                "offset": { "type": "integer", "description": "Character offset for read." },
+                "ms": { "type": "integer", "description": "Wait duration in milliseconds." },
+                "expression": { "type": "string", "description": "JavaScript expression for eval (headless mode)." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Batch steps for steps action." },
+                "screenshot": { "type": "boolean", "description": "Attach an inline screenshot alongside the snapshot." },
+                "clear": { "type": "boolean", "description": "Clear input field before typing." },
+                "submit": { "type": "boolean", "description": "Press Enter after typing." },
+                "extension_ids": { "type": "array", "items": { "type": "string" }, "description": "Extra Chrome extension IDs for install_host." }
+            }
+        }
+    })]
+}
+
+fn computer_tools() -> Vec<Value> {
+    let device = json!({ "type": "string", "description": "Target macOS device name; leave out for this machine." });
+    vec![json!({
+        "name": "codey_computer",
+        "description": "macOS Computer Use: inspect running apps, read window accessibility trees [n] with inline screenshots, and click/type/key/scroll/drag/set_value/steps in apps (backed by agl __computer with per-app approvals).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["permissions", "apps", "state", "open", "click", "type", "key", "scroll", "drag", "set_value", "ax_action", "steps", "stop", "reset", "enable", "disable", "allow_app", "revoke_app"],
+                    "description": "Computer Use operation to perform."
+                },
+                "device": device,
+                "request": { "type": "boolean", "description": "For permissions: prompt macOS Accessibility / Screen Recording dialog." },
+                "app": { "type": "string", "description": "Target app name or bundle_id (from apps)." },
+                "window": { "description": "Optional window id or title." },
+                "element": { "type": "integer", "description": "Element [n] from state." },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "from_x": { "type": "number" },
+                "from_y": { "type": "number" },
+                "to_x": { "type": "number" },
+                "to_y": { "type": "number" },
+                "text": { "type": "string" },
+                "key": { "type": "string" },
+                "value": { "type": "string" },
+                "ax_action": { "type": "string", "description": "Accessibility action name for ax_action." },
+                "state_id": { "type": "string", "description": "State token from previous state/action for stale-state safety." },
+                "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                "amount": { "type": "number" },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Batch steps for steps action (supports click, type, key, scroll, set_value, action, wait)." },
+                "double": { "type": "boolean", "description": "Double-click (sets count=2)." },
+                "count": { "type": "integer", "description": "Click count (1-3)." },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "foreground": { "type": "boolean" },
+                "screenshot": { "type": "boolean", "description": "Set false to skip screenshot capture and return only the accessibility tree." },
+                "clear": { "type": "boolean", "description": "Select all and clear existing text before typing." },
+                "submit": { "type": "boolean" }
+            }
+        }
+    })]
+}
+
 fn tools(opts: &Options) -> Value {
     if opts.tasks_only {
         let mut list = task_tools(false);
         if opts.with_peers {
             list.extend(peer_tools());
+        }
+        if opts.with_browser {
+            list.extend(browser_tools());
+        }
+        if opts.with_computer {
+            list.extend(computer_tools());
         }
         filter_read_only_tools(&mut list, opts);
         return Value::Array(list);
@@ -471,6 +588,8 @@ fn tools(opts: &Options) -> Value {
     ];
     all.extend(task_tools(true));
     all.extend(peer_tools());
+    all.extend(browser_tools());
+    all.extend(computer_tools());
     filter_read_only_tools(&mut all, opts);
     Value::Array(all)
 }
@@ -527,9 +646,112 @@ fn ensure_mutation_allowed(name: &str, device: Option<&str>, args: &Value, opts:
     Ok(())
 }
 
-fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<String> {
+fn extract_tool_output_with_images(mut value: Value) -> ToolOutput {
+    let mut images = Vec::new();
+    if let Some(obj) = value.as_object_mut()
+        && let Some(arr) = obj.remove("images").and_then(|v| v.as_array().cloned())
+    {
+        for img in arr {
+            let mime = img["mime_type"]
+                .as_str()
+                .or_else(|| img["mimeType"].as_str())
+                .unwrap_or("image/png")
+                .to_string();
+            if let Some(data) = img["data"].as_str().filter(|s| !s.is_empty()) {
+                images.push((mime, data.to_string()));
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    ToolOutput { text, images }
+}
+
+fn call_tool(name: &str, args: &Value, opts: &Options) -> Result<ToolOutput> {
     let device = if opts.tasks_only { None } else { args["device"].as_str().filter(|d| !d.is_empty()) };
     ensure_mutation_allowed(name, device, args, opts)?;
+    match name {
+        "codey_browser" if !opts.tasks_only || opts.with_browser => {
+            let action = args["action"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("action is required"))?;
+            let session = opts
+                .thread
+                .map(|t| format!("thread:{t}"))
+                .unwrap_or_else(|| "mcp".to_string());
+            let mode = args["mode"].as_str();
+            let reply = match action {
+                "status" => browser_cli::status(device)?,
+                "stop" => browser_cli::stop(device, Some(&session))?,
+                "install_host" => {
+                    let ids: Vec<String> = args["extension_ids"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    browser_cli::install_host(device, ids)?
+                }
+                "allow_site" => {
+                    let url = args["url"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("url is required"))?;
+                    browser_cli::config(device, json!({ "allow_site": url }))?
+                }
+                "revoke_site" => {
+                    let url = args["url"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("url is required"))?;
+                    browser_cli::config(device, json!({ "revoke_site": url }))?
+                }
+                other => {
+                    let mut p = args.as_object().cloned().unwrap_or_default();
+                    p.remove("action");
+                    p.remove("device");
+                    p.remove("mode");
+                    browser_cli::call_action(device, other, Value::Object(p), mode, Some(&session), true)?
+                }
+            };
+            return Ok(extract_tool_output_with_images(reply));
+        }
+        "codey_computer" if !opts.tasks_only || opts.with_computer => {
+            let action = args["action"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("action is required"))?;
+            let session = opts
+                .thread
+                .map(|t| format!("thread:{t}"))
+                .unwrap_or_else(|| "mcp".to_string());
+            let reply = match action {
+                "permissions" => computer_cli::permissions(device, args["request"].as_bool().unwrap_or(false))?,
+                "stop" => computer_cli::stop(device, Some(&session))?,
+                "reset" => computer_cli::reset(device, Some(&session))?,
+                "enable" => computer_cli::config(device, json!({ "computer_use_enabled": true }))?,
+                "disable" => computer_cli::config(device, json!({ "computer_use_enabled": false }))?,
+                "allow_app" => {
+                    let app = args["app"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("app is required"))?;
+                    computer_cli::config(device, json!({ "allow_app": app }))?
+                }
+                "revoke_app" => {
+                    let app = args["app"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("app is required"))?;
+                    computer_cli::config(device, json!({ "revoke_app": app }))?
+                }
+                other => {
+                    let mapped = if other == "ax_action" { "action" } else { other };
+                    let mut p = args.as_object().cloned().unwrap_or_default();
+                    p.remove("action");
+                    p.remove("device");
+                    if let Some(ax) = p.remove("ax_action") {
+                        p.insert("action".into(), ax);
+                    }
+                    computer_cli::call_action(device, mapped, Value::Object(p), Some(&session), true)?
+                }
+            };
+            return Ok(extract_tool_output_with_images(reply));
+        }
+        _ => {}
+    }
+    call_text_tool(name, device, args, opts).map(ToolOutput::text)
+}
+
+fn call_text_tool(name: &str, device: Option<&str>, args: &Value, opts: &Options) -> Result<String> {
     match name {
         "list_scheduled_tasks" => {
             let all = args["all"].as_bool().unwrap_or(false);
@@ -710,6 +932,8 @@ pub fn ask_peer_direct(req: AskPeerRequest<'_>) -> Result<String> {
     let opts = Options {
         tasks_only: false,
         with_peers: true,
+        with_browser: false,
+        with_computer: false,
         thread: source_thread,
         access: None,
         from_agent: from_agent.map(str::to_string),
@@ -1449,6 +1673,8 @@ mod tests {
             "add_bot_to_group",
             "remove_bot_from_group",
             "update_group",
+            "codey_browser",
+            "codey_computer",
         ] {
             assert!(!names.contains(&forbidden), "mutating tool {forbidden} leaked in read_only");
             let reply = answer(
@@ -1459,5 +1685,40 @@ mod tests {
             .unwrap();
             assert_eq!(reply["isError"], true, "{forbidden} must be rejected in read_only");
         }
+    }
+
+    #[test]
+    fn tasks_only_flags_and_image_blocks_work_for_browser_and_computer() {
+        let extracted = extract_tool_output_with_images(json!({
+            "tab_id": 1,
+            "images": [{ "mime_type": "image/jpeg", "data": "/9j/4AAQ" }]
+        }));
+        assert_eq!(extracted.images.len(), 1);
+        assert_eq!(extracted.images[0].0, "image/jpeg");
+        assert!(!extracted.text.contains("/9j/4AAQ"));
+        let blocks = extracted.into_content();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/jpeg");
+        assert_eq!(blocks[1]["data"], "/9j/4AAQ");
+
+        let args: Vec<String> = [
+            "--tasks-only",
+            "--with-peers",
+            "--with-browser",
+            "--with-computer",
+            "--thread",
+            "7",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let opts = parse_options(&args);
+        assert!(opts.with_browser);
+        assert!(opts.with_computer);
+        let list = answer("tools/list", &json!({}), &opts).unwrap();
+        let names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"codey_browser"));
+        assert!(names.contains(&"codey_computer"));
     }
 }
