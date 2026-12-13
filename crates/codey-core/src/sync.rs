@@ -726,6 +726,10 @@ async fn serve(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
 pub async fn answer(method: String, params: Value) -> Result<Value> {
     if crate::live::serves(&method) {
         crate::live::serve(method, params).await
+    } else if crate::fs_ops::handles(&method) {
+        tokio::task::spawn_blocking(move || crate::fs_ops::serve(&method, params))
+            .await
+            .unwrap_or_else(|err| Err(anyhow!("{err}")))
     } else if method == "core.update" {
         Ok(serde_json::to_value(crate::server_updater::trigger_update().await?)?)
     } else if method == "usage.snapshot" {

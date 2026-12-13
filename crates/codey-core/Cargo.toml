@@ -27,6 +27,7 @@ iana-time-zone = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }
 local-ip-address = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true }
 resvg = { workspace = true }
 rusqlite = { workspace = true }

@@ -467,10 +467,11 @@ impl Settings {
             section = section.child(Self::card(
                 div().children(agents.into_iter().map(|agent| {
                     let id = agent.id.clone();
-                    let enabled = self
-                        .agent_panel
-                        .upgrade()
-                        .is_some_and(|p| p.read(cx).agent_enabled_on(Some(&machine), &id));
+                    let enabled = agent.available
+                        && self
+                            .agent_panel
+                            .upgrade()
+                            .is_some_and(|p| p.read(cx).agent_enabled_on(Some(&machine), &id));
                     let detail = agent_status_detail(&agent);
                     div()
                         .flex()
@@ -617,7 +618,8 @@ impl Settings {
         for (ix, agent) in agents.into_iter().enumerate() {
             let id = agent.id.clone();
             let editing = self.agent_editor.as_ref().is_some_and(|e| !e.is_draft() && e.id == id);
-            let enabled = self.agent_panel.upgrade().is_some_and(|p| p.read(cx).agent_enabled(&id));
+            let enabled = agent.available
+                && self.agent_panel.upgrade().is_some_and(|p| p.read(cx).agent_enabled(&id));
             // The version says it runs; the executable is under Edit.
             let detail = agent_status_detail(&agent);
             let operation = self.agent_operation.as_ref().filter(|operation| operation.agent == id);

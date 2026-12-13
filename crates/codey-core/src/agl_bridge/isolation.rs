@@ -177,6 +177,16 @@ pub fn restore_agent_env(cmd: &mut std::process::Command) {
     restore_agent_env_from(cmd, &orig.process);
 }
 
+/// Original process-level values of Codey-isolated agent env vars (or empty
+/// if isolation has not run), for callers that construct custom environment
+/// blocks directly (such as Windows ConPTY `CreateProcessW`).
+pub fn restored_agent_env_pairs() -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    ORIGINAL_AGENT_ENV
+        .get()
+        .map(|orig| orig.process.clone())
+        .unwrap_or_default()
+}
+
 pub(super) fn restore_agent_env_from(
     cmd: &mut std::process::Command,
     original: &[(&'static str, Option<std::ffi::OsString>)],
